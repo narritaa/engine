@@ -3,6 +3,7 @@ export module app.script;
 import std;
 import core.text;
 import core.system;
+import media.project;
 import media.gimbal;
 
 export enum class ClipKind {
@@ -169,11 +170,14 @@ Status apply_audio_entry_options(const KeyValueMap& options,
 }
 
 export Result<ScriptDocument> load_script(const std::filesystem::path& path,
-                                          const KeyValueMap& default_speakers) {
+                                          const KeyValueMap& default_speakers,
+                                          const EngineDefaults& defaults = {}) {
     auto content = read_text(path);
     if (!content) return fail(std::move(content.error()));
 
     ScriptDocument document;
+    document.audio.duck_db = defaults.audio_duck_db;
+    document.audio.threshold_db = defaults.audio_threshold_db;
     document.speakers = default_speakers;
     if (!document.speakers.contains("GROUP")) document.speakers["GROUP"] = "#FFFFFF";
 
@@ -225,8 +229,19 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
         auto fields = split(remainder, '|');
 
         if (keyword == "target") {
-            if (fields.size() >= 1 && !fields[0].empty()) document.aspect = fields[0];
-            if (fields.size() >= 2 && !fields[1].empty()) document.vertical_layout = to_lower(fields[1]);
+            if (fields.size() >= 1 && !fields[0].empty()) {
+                if (fields[0] != "16:9" && fields[0] != "9:16") {
+                    return fail(std::format("{}: invalid target aspect '{}' (expected 16:9 or 9:16)", location, fields[0]));
+                }
+                document.aspect = fields[0];
+            }
+            if (fields.size() >= 2 && !fields[1].empty()) {
+                std::string vl = to_lower(fields[1]);
+                if (vl != "journal" && vl != "blur" && vl != "full") {
+                    return fail(std::format("{}: invalid vertical layout '{}' (expected journal, blur, or full)", location, fields[1]));
+                }
+                document.vertical_layout = std::move(vl);
+            }
         } else if (keyword == "speaker" && fields.size() >= 2) {
             document.speakers[to_upper(fields[0])] = fields[1];
         } else if (keyword == "audio") {
@@ -249,7 +264,7 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
             clip.kind = ClipKind::Card;
             clip.id = fields[0];
             clip.duration = *duration;
-            clip.background_color = fields[2];
+            clip.background_color = fields[2].empty() ? defaults.card_bg : fields[2];
             clip.title = fields[3];
 
             std::string option_text;
@@ -280,7 +295,13 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
             clip.duration = *duration;
             if (fields.size() >= 4) {
                 auto options = parse_key_values(fields[3]);
-                if (options.contains("layout")) clip.layout = to_lower(options["layout"]);
+                if (options.contains("layout")) {
+                    std::string lv = to_lower(options["layout"]);
+                    if (lv != "inherit" && lv != "journal" && lv != "blur" && lv != "full") {
+                        return fail(std::format("{}: invalid photo layout '{}' (expected inherit, journal, blur, or full)", location, options["layout"]));
+                    }
+                    clip.layout = std::move(lv);
+                }
                 if (options.contains("filter")) clip.filter = options["filter"];
                 if (auto status = apply_fade_options(options, location, clip.fade_in, clip.fade_out); !status) {
                     return fail(std::move(status.error()));
@@ -304,6 +325,7 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
             clip.source = fields[1];
             clip.start = *start;
             clip.end = *end;
+            clip.gimbal = default_gimbal_settings(defaults);
 
             if (fields.size() >= 5) {
                 auto options = parse_key_values(fields[4]);
@@ -315,8 +337,20 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
                     }
                     clip.speed = *parsed;
                 }
-                if (options.contains("stabilize")) clip.stabilization = to_lower(options["stabilize"]);
-                if (options.contains("layout")) clip.layout = to_lower(options["layout"]);
+                if (options.contains("stabilize")) {
+                    std::string sv = to_lower(options["stabilize"]);
+                    if (sv != "gimbal" && sv != "raw") {
+                        return fail(std::format("{}: invalid stabilize '{}' (expected gimbal or raw)", location, options["stabilize"]));
+                    }
+                    clip.stabilization = std::move(sv);
+                }
+                if (options.contains("layout")) {
+                    std::string lv = to_lower(options["layout"]);
+                    if (lv != "inherit" && lv != "journal" && lv != "blur" && lv != "full") {
+                        return fail(std::format("{}: invalid layout '{}' (expected inherit, journal, blur, or full)", location, options["layout"]));
+                    }
+                    clip.layout = std::move(lv);
+                }
                 if (options.contains("filter")) clip.filter = options["filter"];
                 if (auto status = apply_fade_options(options, location, clip.fade_in, clip.fade_out); !status) {
                     return fail(std::move(status.error()));
@@ -326,12 +360,26 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
                     if (!parsed) return fail(std::move(parsed.error()));
                     clip.gain_db = *parsed;
                 }
-                if (options.contains("mute_audio")) clip.mute_audio = (options["mute_audio"] == "1");
-                if (options.contains("mute_music")) clip.mute_music = (options["mute_music"] == "1");
-                if (options.contains("polish")) clip.polish_audio = (options["polish"] != "0");
+                if (options.contains("mute_audio")) {
+                    auto parsed = parse_bool_option(options["mute_audio"], location + " mute_audio");
+                    if (!parsed) return fail(std::move(parsed.error()));
+                    clip.mute_audio = *parsed;
+                }
+                if (options.contains("mute_music")) {
+                    auto parsed = parse_bool_option(options["mute_music"], location + " mute_music");
+                    if (!parsed) return fail(std::move(parsed.error()));
+                    clip.mute_music = *parsed;
+                }
+                if (options.contains("polish")) {
+                    auto parsed = parse_bool_option(options["polish"], location + " polish");
+                    if (!parsed) return fail(std::move(parsed.error()));
+                    clip.polish_audio = *parsed;
+                }
                 if (options.contains("clock")) {
-                    clip.show_clock = (options["clock"] != "0");
-                    if (options["clock"] != "1" && options["clock"] != "0") {
+                    if (auto parsed = parse_bool_option(options["clock"], location + " clock")) {
+                        clip.show_clock = *parsed;
+                    } else {
+                        clip.show_clock = true;
                         clip.clock_text = options["clock"];
                     }
                 }
@@ -418,8 +466,16 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
                 entry.slot = *parsed;
             }
             if (options.contains("color")) entry.color = options["color"];
-            if (options.contains("bold")) entry.bold = (options["bold"] != "0");
-            if (options.contains("italic")) entry.italic = (options["italic"] == "1");
+            if (options.contains("bold")) {
+                auto parsed = parse_bool_option(options["bold"], location + " subtitle bold");
+                if (!parsed) return fail(std::move(parsed.error()));
+                entry.bold = *parsed;
+            }
+            if (options.contains("italic")) {
+                auto parsed = parse_bool_option(options["italic"], location + " subtitle italic");
+                if (!parsed) return fail(std::move(parsed.error()));
+                entry.italic = *parsed;
+            }
             document.subtitles.push_back(std::move(entry));
         } else if (keyword == "note" && fields.size() >= 6) {
             auto start = parse_number<double>(fields[1], location + " note start");
@@ -438,6 +494,8 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
             entry.x_percent = *x_percent;
             entry.y_percent = *y_percent;
             entry.primary_text = fields[5];
+            entry.color = defaults.note_color;
+            entry.font_size = defaults.note_size;
 
             pending_refs.push_back({location, "note", entry.clip_id});
 
@@ -463,9 +521,21 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
                 entry.rotation = *parsed;
             }
             if (options.contains("color")) entry.color = options["color"];
-            if (options.contains("box")) entry.boxed = (options["box"] != "0");
-            if (options.contains("bold")) entry.bold = (options["bold"] == "1");
-            if (options.contains("italic")) entry.italic = (options["italic"] == "1");
+            if (options.contains("box")) {
+                auto parsed = parse_bool_option(options["box"], location + " note box");
+                if (!parsed) return fail(std::move(parsed.error()));
+                entry.boxed = *parsed;
+            }
+            if (options.contains("bold")) {
+                auto parsed = parse_bool_option(options["bold"], location + " note bold");
+                if (!parsed) return fail(std::move(parsed.error()));
+                entry.bold = *parsed;
+            }
+            if (options.contains("italic")) {
+                auto parsed = parse_bool_option(options["italic"], location + " note italic");
+                if (!parsed) return fail(std::move(parsed.error()));
+                entry.italic = *parsed;
+            }
             document.notes.push_back(std::move(entry));
         } else if (keyword == "music" && fields.size() >= 5) {
             auto source_start = parse_number<double>(fields[3], location + " music start");
@@ -524,7 +594,11 @@ export Result<ScriptDocument> load_script(const std::filesystem::path& path,
                     options, location, "voiceover",
                     entry.source_start, entry.duration, entry.gain_db, entry.fade_in, entry.fade_out);
                 if (!status) return fail(std::move(status.error()));
-                if (options.contains("polish")) entry.polish = (options["polish"] != "0");
+                if (options.contains("polish")) {
+                    auto parsed = parse_bool_option(options["polish"], location + " voiceover polish");
+                    if (!parsed) return fail(std::move(parsed.error()));
+                    entry.polish = *parsed;
+                }
             }
             document.voiceovers.push_back(std::move(entry));
         } else {

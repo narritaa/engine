@@ -84,6 +84,7 @@ std::string resolve_clock_label(const TimelineEntry& entry, const ProjectConfig&
 export Result<std::size_t> write_subtitles(const std::vector<TimelineEntry>& timeline,
                                            const ScriptDocument& document,
                                            const ProjectConfig& config,
+                                           const EngineDefaults& defaults,
                                            int play_width,
                                            int play_height,
                                            const std::filesystem::path& ass_path,
@@ -94,17 +95,23 @@ export Result<std::size_t> write_subtitles(const std::vector<TimelineEntry>& tim
         timeline_by_id[entry.clip->id] = &entry;
     }
 
+    int sub_default_size = portrait ? defaults.sub_size_portrait : defaults.sub_size_landscape;
+    int clk_default_size = portrait ? defaults.clock_size_portrait : defaults.clock_size_landscape;
+    int card_default_size = portrait ? defaults.card_size_portrait : defaults.card_size_landscape;
+    int note_default_size = defaults.note_size;
+    const std::string& font = defaults.font_name;
+
     std::ostringstream ass;
     ass << "[Script Info]\nScriptType: v4.00+\nPlayResX: " << play_width << "\nPlayResY: " << play_height
         << "\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n"
         << "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        << "Style: Sub,Segoe UI," << (portrait ? 40 : 44) << ",&H00FFFFFF,&H00FFFFFF,&H000A0A0A,&H80000000,-1,0,0,0,100,100,0,0,1,3.8,1.2,2,"
+        << "Style: Sub," << font << "," << sub_default_size << ",&H00FFFFFF,&H00FFFFFF,&H000A0A0A,&H80000000,-1,0,0,0,100,100,0,0,1,3.8,1.2,2,"
         << (portrait ? 64 : 90) << "," << (portrait ? 160 : 90) << "," << (portrait ? 360 : 48) << ",1\n"
-        << "Style: Note,Segoe UI,38,&H00D9ECF2,&H00D9ECF2,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,3.0,1.0,5,60,60,60,1\n"
-        << "Style: NBox,Segoe UI,38,&H00D9ECF2,&H00D9ECF2,&H90101215,&H90101215,0,0,0,0,100,100,0,0,3,12,0,5,60,60,60,1\n"
-        << "Style: Clk,Segoe UI," << (portrait ? 34 : 36) << ",&H38FFFFFF,&H00FFFFFF,&H00101010,&H80000000,-1,0,0,0,100,100,1,0,1,2.2,0.8,9,60,"
+        << "Style: Note," << font << "," << note_default_size << ",&H00D9ECF2,&H00D9ECF2,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,3.0,1.0,5,60,60,60,1\n"
+        << "Style: NBox," << font << "," << note_default_size << ",&H00D9ECF2,&H00D9ECF2,&H90101215,&H90101215,0,0,0,0,100,100,0,0,3,12,0,5,60,60,60,1\n"
+        << "Style: Clk," << font << "," << clk_default_size << ",&H38FFFFFF,&H00FFFFFF,&H00101010,&H80000000,-1,0,0,0,100,100,1,0,1,2.2,0.8,9,60,"
         << (portrait ? 120 : 70) << "," << (portrait ? 140 : 54) << ",1\n"
-        << "Style: Card,Segoe UI," << (portrait ? 68 : 76) << ",&H00FFFFFF,&H00FFFFFF,&H000A0A0A,&H80000000,-1,0,0,0,100,100,0,0,1,2.0,1.5,5,80,80,80,1\n\n"
+        << "Style: Card," << font << "," << card_default_size << ",&H00FFFFFF,&H00FFFFFF,&H000A0A0A,&H80000000,-1,0,0,0,100,100,0,0,1,2.0,1.5,5,80,80,80,1\n\n"
         << "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
 
     std::vector<std::pair<double, std::string>> events;
@@ -116,7 +123,8 @@ export Result<std::size_t> write_subtitles(const std::vector<TimelineEntry>& tim
             std::string body = escape_ass(clip.title);
             if (!clip.subtitle.empty()) {
                 body += std::format("\\N{{\\fs{}\\b0\\c&H0098E0FF&}}{}",
-                                    portrait ? 36 : 40, escape_ass(clip.subtitle));
+                                    std::max(16, int(std::lround(card_default_size * 0.53))),
+                                    escape_ass(clip.subtitle));
             }
             double event_start = entry.start + 0.15;
             double event_end = std::max(entry.start + 0.4, entry.end - 0.15);
@@ -131,7 +139,7 @@ export Result<std::size_t> write_subtitles(const std::vector<TimelineEntry>& tim
             std::string label = resolve_clock_label(entry, config);
             if (!label.empty()) {
                 double event_start = entry.start + 0.2;
-                double event_end = std::min(entry.end - 0.1, entry.start + 3.7);
+                double event_end = std::min(entry.end - 0.1, event_start + std::max(0.2, defaults.clock_duration));
                 events.emplace_back(
                     event_start,
                     std::format("Dialogue: 5,{},{},Clk,CLK,0,0,0,,{{\\fad(300,350)}}{}",
@@ -160,15 +168,44 @@ export Result<std::size_t> write_subtitles(const std::vector<TimelineEntry>& tim
         return a.start != b.start ? a.start < b.start : a.end < b.end;
     });
 
+    double usable_width = std::max(200.0, double(play_width - (portrait ? 224 : 180)));
+    auto estimate_lines = [&](std::string_view text, int fs) {
+        int lines = 0;
+        std::size_t pos = 0;
+        while (pos <= text.size()) {
+            auto nl = text.find('\n', pos);
+            std::string_view seg = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+            std::size_t chars = 0;
+            for (unsigned char ch : seg) {
+                if ((ch & 0xC0) != 0x80 && ch != '\r') ++chars;
+            }
+            lines += std::max(1, int(std::ceil(double(chars) * double(fs) * 0.52 / usable_width)));
+            if (nl == std::string_view::npos) break;
+            pos = nl + 1;
+        }
+        return std::max(1, lines);
+    };
+
+    const int min_slot_step = portrait ? 108 : 88;
     std::vector<double> slot_ends;
+    std::vector<int> slot_heights;
     for (const auto& item : placed) {
         const SubtitleEntry& subtitle = *item.subtitle;
+        int font_size = subtitle.font_size > 0 ? subtitle.font_size : sub_default_size;
+        int sec_size = std::max(22, int(font_size * 0.74));
+        int block_height = estimate_lines(subtitle.primary_text, font_size) * int(std::lround(font_size * 1.25));
+        if (!subtitle.secondary_text.empty()) {
+            block_height += estimate_lines(subtitle.secondary_text, sec_size) * int(std::lround(sec_size * 1.25));
+        }
+        block_height = std::max(min_slot_step, block_height + 24);
+
         int slot = subtitle.slot;
         if (slot < 0) {
             for (std::size_t i = 0; i < slot_ends.size(); ++i) {
                 if (slot_ends[i] <= item.start + 0.04) {
                     slot = int(i);
                     slot_ends[i] = item.end;
+                    slot_heights[i] = block_height;
                     break;
                 }
             }
@@ -176,15 +213,21 @@ export Result<std::size_t> write_subtitles(const std::vector<TimelineEntry>& tim
                 if (slot_ends.size() < 3) {
                     slot = int(slot_ends.size());
                     slot_ends.push_back(item.end);
+                    slot_heights.push_back(block_height);
                 } else {
                     slot = 2;
                     slot_ends[2] = std::max(slot_ends[2], item.end);
+                    slot_heights[2] = std::max(slot_heights[2], block_height);
                 }
             }
         } else {
             slot = std::clamp(slot, 0, 2);
-            if (slot_ends.size() <= std::size_t(slot)) slot_ends.resize(std::size_t(slot) + 1, 0.0);
+            if (slot_ends.size() <= std::size_t(slot)) {
+                slot_ends.resize(std::size_t(slot) + 1, 0.0);
+                slot_heights.resize(std::size_t(slot) + 1, min_slot_step);
+            }
             slot_ends[std::size_t(slot)] = std::max(slot_ends[std::size_t(slot)], item.end);
+            slot_heights[std::size_t(slot)] = block_height;
         }
 
         std::string color = "#FFFFFF";
@@ -194,11 +237,15 @@ export Result<std::size_t> write_subtitles(const std::vector<TimelineEntry>& tim
             color = found->second;
         }
 
-        int font_size = subtitle.font_size > 0 ? subtitle.font_size : (portrait ? 40 : 44);
-        double default_y = portrait ? 80.0 : 91.0;
+        int y_offset = 0;
+        for (int s = 0; s < slot; ++s) {
+            bool active_below = (std::size_t(s) < slot_ends.size() && slot_ends[std::size_t(s)] > item.start + 0.04);
+            y_offset += active_below ? slot_heights[std::size_t(s)] : min_slot_step;
+        }
+        double default_y = portrait ? defaults.sub_y_portrait : defaults.sub_y_landscape;
         double y_percent = subtitle.y_percent > 0.0 ? subtitle.y_percent : default_y;
         int y_position = std::clamp(
-            int(std::lround(play_height * y_percent / 100.0)) - slot * (portrait ? 128 : 96),
+            int(std::lround(play_height * y_percent / 100.0)) - y_offset,
             80, play_height - 30);
         int x_position = int(play_width * (portrait ? 0.46 : 0.5));
 

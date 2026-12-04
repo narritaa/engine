@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     } else if (command == "render") {
         status = run_render(*workspace, arguments);
     } else if (command == "mix-audio") {
-        status = run_mix_audio(arguments);
+        status = run_mix_audio(*workspace, arguments);
     } else {
         std::cerr << "[Error] Unknown command: " << command << "\n";
         return 2;

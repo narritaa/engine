@@ -30,6 +30,10 @@ export struct GimbalSettings {
     }
 };
 
+export GimbalSettings default_gimbal_settings(const EngineDefaults& d) {
+    return GimbalSettings{d.gimbal_radius, d.gimbal_shift, d.gimbal_angle, d.gimbal_strength, d.gimbal_zoom};
+}
+
 export struct TrfData {
     bool valid = false;
     TrfHeader header;
@@ -564,11 +568,21 @@ export Result<MotionWindow> compute_motion_window(const Workspace& workspace,
     auto source_duration = probe_duration(source);
     if (!source_duration) return fail(std::move(source_duration.error()));
 
-    double win_start = std::max(0.0, std::round((start_time - 0.8) * 100.0) / 100.0);
-    double win_end = std::min(*source_duration, std::round((end_time + 0.8) * 100.0) / 100.0);
-    double pre_pad = std::min(1.0, win_start);
-    double post_pad = std::min(1.0, std::max(0.0, *source_duration - win_end));
+    const auto& d = workspace.defaults;
+    double win_start = std::max(0.0, std::round((start_time - d.motion_margin) * 100.0) / 100.0);
+    double win_end = std::min(*source_duration, std::round((end_time + d.motion_margin) * 100.0) / 100.0);
+    double pre_pad = std::min(d.motion_pad, win_start);
+    double post_pad = std::min(d.motion_pad, std::max(0.0, *source_duration - win_end));
     double keep_duration = std::max(0.1, win_end - win_start);
+
+    bool default_detect = (d.fps == 30 && d.vidstab_shakiness == 10 &&
+                           d.vidstab_accuracy == 15 && d.vidstab_stepsize == 6 &&
+                           std::abs(d.motion_pad - 1.0) < 1e-6);
+    std::string detect_tag = default_detect
+        ? ""
+        : std::format("|fps={}|vs={}:{}:{}|pad={}",
+                      d.fps, d.vidstab_shakiness, d.vidstab_accuracy, d.vidstab_stepsize,
+                      format_number(d.motion_pad, 2));
 
     return MotionWindow{
         win_start,
@@ -577,7 +591,7 @@ export Result<MotionWindow> compute_motion_window(const Workspace& workspace,
         keep_duration,
         std::max(0.0, win_start - pre_pad),
         keep_duration + pre_pad + post_pad,
-        hash12(std::format("{}|{}|{}", workspace.media_key(source), format_number(win_start, 2), format_number(win_end, 2)))
+        hash12(std::format("{}|{}|{}{}", workspace.media_key(source), format_number(win_start, 2), format_number(win_end, 2), detect_tag))
     };
 }
 
@@ -585,28 +599,42 @@ export Result<std::filesystem::path> ensure_raw_trf(const Workspace& workspace,
                                                     const std::filesystem::path& source,
                                                     const MotionWindow& window) {
     auto output_path = workspace.trf_raw_directory / ("w_" + window.key + ".trf");
+    auto fp_path = workspace.trf_raw_directory / ("w_" + window.key + ".fp");
+    std::string source_fp = file_fingerprint(source);
+
     if (is_valid_file(output_path, 500)) {
-        std::error_code src_err, trf_err;
-        auto src_time = std::filesystem::last_write_time(source, src_err);
-        auto trf_time = std::filesystem::last_write_time(output_path, trf_err);
-        if (!src_err && !trf_err && src_time <= trf_time) return output_path;
+        if (auto saved_fp = read_text(fp_path); saved_fp) {
+            if (trim(*saved_fp) == source_fp) return output_path;
+        } else {
+            std::error_code src_err, trf_err;
+            auto src_time = std::filesystem::last_write_time(source, src_err);
+            auto trf_time = std::filesystem::last_write_time(output_path, trf_err);
+            if (!src_err && !trf_err && src_time <= trf_time) {
+                (void)write_text(fp_path, source_fp);
+                return output_path;
+            }
+        }
     }
 
+    const auto& d = workspace.defaults;
     auto temp_path = output_path;
     temp_path += ".tmp";
     auto status = run_checked({
-        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning", "-threads", "4",
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+        "-threads", std::to_string(d.threads_detect),
         "-ss", format_number(window.decode_start),
         "-t", format_number(window.decode_duration),
         "-i", to_utf8(source),
-        "-vf", "fps=30,vidstabdetect=shakiness=10:accuracy=15:stepsize=6:result=" +
-               escape_filter(to_utf8(temp_path.filename())),
+        "-vf", std::format("fps={},vidstabdetect=shakiness={}:accuracy={}:stepsize={}:result={}",
+                           d.fps, d.vidstab_shakiness, d.vidstab_accuracy, d.vidstab_stepsize,
+                           escape_filter(to_utf8(temp_path.filename()))),
         "-f", "null", "-"
     }, workspace.trf_raw_directory, "detect");
     if (!status) return fail(std::move(status.error()));
 
     auto moved = replace_file(temp_path, output_path);
     if (!moved) return fail(std::move(moved.error()));
+    (void)write_text(fp_path, source_fp);
     return output_path;
 }
 

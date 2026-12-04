@@ -34,14 +34,14 @@ export struct MixSpec {
     double attack_ms = 50.0;
     double release_ms = 340.0;
     double ceiling_db = -1.0;
+    double rms_ms = 30.0;
+    double lookahead_ms = 25.0;
     std::vector<AudioClip> clips;
     std::vector<MuteRegion> mutes;
 };
 
 constexpr double SampleRate = 48000.0;
 constexpr std::uint32_t SampleRateHz = 48000;
-constexpr std::size_t RmsWindowFrames = 1440;
-constexpr std::size_t LookaheadFrames = 1200;
 constexpr std::uint64_t MaxWavDataBytes = 0xFFFFFF00ULL;
 
 std::optional<std::vector<float>> try_read_pcm48_wav(const std::filesystem::path& path,
@@ -155,44 +155,20 @@ Result<std::vector<float>> load_pcm_48k(std::string_view path,
 }
 
 export Status mix_audio(const MixSpec& spec, const std::filesystem::path& output_wav) {
-    std::vector<std::vector<float>> decoded(spec.clips.size());
-    auto decode_status = parallel_for(spec.clips.size(), 4, [&](std::size_t index) -> Status {
-        const auto& clip = spec.clips[index];
-        auto samples = load_pcm_48k(clip.path, clip.source_start, clip.duration);
-        if (!samples) return fail(std::move(samples.error()));
-        decoded[index] = std::move(*samples);
-        return {};
-    });
-    if (!decode_status) return decode_status;
-
     std::size_t total_frames = std::size_t(std::max(0.0, spec.duration) * SampleRate);
-    if (total_frames == 0) {
-        for (std::size_t i = 0; i < spec.clips.size(); ++i) {
-            std::size_t clip_end = std::size_t(std::max(0.0, spec.clips[i].timeline_start) * SampleRate) +
-                                   decoded[i].size() / 2;
-            total_frames = std::max(total_frames, clip_end);
-        }
-    }
-    if (total_frames == 0) total_frames = 4800;
+    std::array<std::vector<float>, 3> stems;
 
-    std::array<std::vector<float>, 3> stems = {
-        std::vector<float>(total_frames * 2, 0.0f),
-        std::vector<float>(total_frames * 2, 0.0f),
-        std::vector<float>(total_frames * 2, 0.0f)
-    };
-
-    for (std::size_t i = 0; i < spec.clips.size(); ++i) {
-        const auto& clip = spec.clips[i];
-        std::vector<float> samples = std::move(decoded[i]);
+    auto mix_clip_into_stem = [&](const AudioClip& clip,
+                                  const std::vector<float>& samples,
+                                  std::vector<float>& target_stem) {
         std::size_t frame_count = samples.size() / 2;
         std::size_t dest_frame = std::size_t(std::max(0.0, clip.timeline_start) * SampleRate);
-        if (frame_count == 0 || dest_frame >= total_frames) continue;
+        if (frame_count == 0 || dest_frame >= total_frames) return;
 
         std::size_t copy_frames = std::min(frame_count, total_frames - dest_frame);
         std::size_t fade_in_frames = std::size_t(std::max(0.0, clip.fade_in) * SampleRate);
         std::size_t fade_out_frames = std::size_t(std::max(0.0, clip.fade_out) * SampleRate);
         float linear_gain = float(std::pow(10.0, clip.gain_db / 20.0));
-        auto& target_stem = stems[std::size_t(std::clamp(int(clip.bus), 0, 2))];
 
         for (std::size_t k = 0; k < copy_frames; ++k) {
             float envelope = 1.0f;
@@ -206,9 +182,47 @@ export Status mix_audio(const MixSpec& spec, const std::filesystem::path& output
             target_stem[(dest_frame + k) * 2] += samples[k * 2] * scale;
             target_stem[(dest_frame + k) * 2 + 1] += samples[k * 2 + 1] * scale;
         }
+    };
+
+    if (total_frames > 0) {
+        for (auto& stem : stems) stem.assign(total_frames * 2, 0.0f);
+        std::array<std::mutex, 3> bus_mutexes;
+        auto decode_status = parallel_for(spec.clips.size(), 4, [&](std::size_t index) -> Status {
+            const auto& clip = spec.clips[index];
+            auto samples = load_pcm_48k(clip.path, clip.source_start, clip.duration);
+            if (!samples) return fail(std::move(samples.error()));
+            std::size_t bus_idx = std::size_t(std::clamp(int(clip.bus), 0, 2));
+            std::lock_guard lock(bus_mutexes[bus_idx]);
+            mix_clip_into_stem(clip, *samples, stems[bus_idx]);
+            return {};
+        });
+        if (!decode_status) return decode_status;
+    } else {
+        std::vector<std::vector<float>> decoded(spec.clips.size());
+        auto decode_status = parallel_for(spec.clips.size(), 4, [&](std::size_t index) -> Status {
+            const auto& clip = spec.clips[index];
+            auto samples = load_pcm_48k(clip.path, clip.source_start, clip.duration);
+            if (!samples) return fail(std::move(samples.error()));
+            decoded[index] = std::move(*samples);
+            return {};
+        });
+        if (!decode_status) return decode_status;
+
+        for (std::size_t i = 0; i < spec.clips.size(); ++i) {
+            std::size_t clip_end = std::size_t(std::max(0.0, spec.clips[i].timeline_start) * SampleRate) +
+                                   decoded[i].size() / 2;
+            total_frames = std::max(total_frames, clip_end);
+        }
+        if (total_frames == 0) total_frames = 4800;
+
+        for (auto& stem : stems) stem.assign(total_frames * 2, 0.0f);
+        for (std::size_t i = 0; i < spec.clips.size(); ++i) {
+            const auto& clip = spec.clips[i];
+            std::vector<float> samples = std::move(decoded[i]);
+            std::size_t bus_idx = std::size_t(std::clamp(int(clip.bus), 0, 2));
+            mix_clip_into_stem(clip, samples, stems[bus_idx]);
+        }
     }
-    decoded.clear();
-    decoded.shrink_to_fit();
 
     std::vector<float> mute_envelope(total_frames, 1.0f);
     double max_seconds = double(total_frames) / SampleRate;
@@ -257,20 +271,37 @@ export Status mix_audio(const MixSpec& spec, const std::filesystem::path& output
         return 0.5 * (left * left + right * right);
     };
 
+    const std::size_t rms_window_frames = std::max<std::size_t>(
+        1, std::size_t(std::llround(std::max(1.0, spec.rms_ms) * 0.001 * SampleRate)));
+    const std::size_t lookahead_frames = std::size_t(
+        std::llround(std::max(0.0, spec.lookahead_ms) * 0.001 * SampleRate));
+
     std::vector<std::int16_t> pcm(total_frames * 2);
     double rolling_power = 0.0;
     float duck_envelope = 1.0f;
-    for (std::size_t k = 0; k < std::min(RmsWindowFrames, total_frames); ++k) {
-        rolling_power += dialogue_power(k);
-    }
+    std::size_t cur_lo = 0;
+    std::size_t cur_hi = 0;
 
     for (std::size_t i = 0; i < total_frames; ++i) {
-        if (i + LookaheadFrames >= RmsWindowFrames) {
-            std::size_t oldest = i + LookaheadFrames - RmsWindowFrames;
-            rolling_power = std::max(0.0, rolling_power + dialogue_power(i + LookaheadFrames) - dialogue_power(oldest));
+        std::size_t next_hi = std::min(total_frames, i + lookahead_frames + 1);
+        std::size_t next_lo = (i + lookahead_frames + 1 > rms_window_frames)
+            ? (i + lookahead_frames + 1 - rms_window_frames)
+            : 0;
+        next_lo = std::min(next_lo, total_frames);
+
+        if ((i & 0xFFFF) == 0) {
+            rolling_power = 0.0;
+            for (std::size_t k = next_lo; k < next_hi; ++k) {
+                rolling_power += dialogue_power(k);
+            }
+            cur_lo = next_lo;
+            cur_hi = next_hi;
+        } else {
+            while (cur_hi < next_hi) rolling_power += dialogue_power(cur_hi++);
+            while (cur_lo < next_lo) rolling_power = std::max(0.0, rolling_power - dialogue_power(cur_lo++));
         }
 
-        double rms_db = 20.0 * std::log10(std::sqrt(rolling_power / double(RmsWindowFrames) + 1e-12));
+        double rms_db = 20.0 * std::log10(std::sqrt(rolling_power / double(rms_window_frames) + 1e-12));
         double blend = std::clamp((rms_db - (spec.threshold_db - 4.0)) / 8.0, 0.0, 1.0);
         float target_gain = 1.0f + float(blend) * (duck_linear - 1.0f);
         float coefficient = target_gain < duck_envelope ? attack_coefficient : release_coefficient;

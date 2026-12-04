@@ -35,12 +35,16 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
                                        const std::string& default_vertical_layout,
                                        const RenderConfig& config,
                                        const std::filesystem::path& cuts_directory) {
+    const auto& d = workspace.defaults;
     bool landscape = config.width > config.height;
+    std::string quality_sig = (config.codec == "qsv" && !config.qsv_icq)
+        ? std::format("vbr:{}:{}:{}", format_number(config.qsv_intermediate_mbps, 1), config.qsv_intermediate_max_mbps, config.fps)
+        : std::format("crf:{}:{}:{}:{}", config.crf, config.intermediate_crf_delta, config.intermediate_crf_min, config.fps);
     std::string encode_signature = std::format(
         "{}|{}|{}|{}{}{}",
         config.codec,
         config.preset,
-        (config.codec == "qsv" && !config.qsv_icq) ? 0 : config.crf,
+        quality_sig,
         config.tag,
         config.short_side > 540 ? "|q2" : "",
         config.qsv_icq ? "|icq" : "");
@@ -62,10 +66,11 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
             temp += ".tmp.mp4";
             std::string fade_filter = build_video_fade(clip.fade_in, clip.fade_out, duration);
             std::vector<std::string> command = {
-                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning", "-threads", "2",
+                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+                "-threads", std::to_string(d.threads_card),
                 "-f", "lavfi",
-                "-i", std::format("color=c={}:s={}x{}:r=30:d={}",
-                                  clip.background_color, config.width, config.height, format_number(duration))
+                "-i", std::format("color=c={}:s={}x{}:r={}:d={}",
+                                  clip.background_color, config.width, config.height, config.fps, format_number(duration))
             };
             if (!fade_filter.empty()) {
                 command.insert(command.end(), {"-vf", fade_filter.substr(1)});
@@ -96,12 +101,21 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
     bool stabilize = (clip.kind == ClipKind::Video) && config.stabilize && clip.stabilization != "raw";
     double speed = std::max(0.25, clip.speed);
 
+    double effective_end = clip.end;
+    if (clip.kind == ClipKind::Video && info->duration > 0.0) {
+        if (clip.start >= info->duration) {
+            return fail(std::format("Clip '{}' start ({}s) exceeds media duration ({}s)",
+                                    clip.id, format_number(clip.start, 2), format_number(info->duration, 2)));
+        }
+        effective_end = std::min(clip.end, info->duration);
+    }
+
     std::string gimbal_signature = "0";
     MotionWindow window{};
     GimbalSettings active_gimbal{};
 
     if (stabilize) {
-        auto computed = compute_motion_window(workspace, *source, clip.start, clip.end);
+        auto computed = compute_motion_window(workspace, *source, clip.start, effective_end);
         if (!computed) return fail(std::move(computed.error()));
         window = std::move(*computed);
 
@@ -112,7 +126,7 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
             auto config_path = workspace.trf_gimbal_directory / ("w_" + window.key + ".cfg");
             auto nudge_path = workspace.trf_gimbal_directory / ("w_" + window.key + ".nudge");
 
-            auto loaded = load_gimbal_settings(config_path);
+            auto loaded = load_gimbal_settings(config_path, default_gimbal_settings(d));
             if (!loaded) return fail(std::move(loaded.error()));
             active_gimbal = *loaded;
 
@@ -121,14 +135,26 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
         }
     }
 
+    std::string scale_flags = "flags=" + (config.short_side > 540 ? d.scale_flags_high : d.scale_flags_low);
+    std::string blur_filter = (clip.kind == ClipKind::Video && speed >= d.speed_blur_threshold &&
+                               config.short_side > 240 && !d.speed_blur_filter.empty())
+        ? (d.speed_blur_filter + ",")
+        : "";
+    std::string layout_signature = layout;
+    if (layout == "journal") {
+        layout_signature = std::format("journal|{}|{}|{}|{}", d.journal_bg, d.journal_border, d.journal_frame_h, d.journal_pos_x);
+    } else if (layout == "blur") {
+        layout_signature = std::format("blur|{}|{}|{}", d.blur_border, d.blur_frame_w, d.blur_bg_filter);
+    }
+
     std::string source_stamp = file_fingerprint(*source);
     std::string clip_hash = hash12(std::format(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         int(clip.kind), workspace.media_key(*source), source_stamp,
-        format_number(clip.start, 2), format_number(clip.end, 2),
+        format_number(clip.start, 2), format_number(effective_end, 2),
         format_number(clip.duration, 2), format_number(speed, 3),
         format_number(clip.fade_in, 2), format_number(clip.fade_out, 2),
-        clip.filter, gimbal_signature, layout, encode_signature));
+        clip.filter, gimbal_signature, layout_signature, scale_flags, blur_filter, encode_signature));
     auto output = cuts_directory / std::format("{}_{}.mp4", clip.id, clip_hash);
     if (is_valid_file(output)) {
         auto actual_duration = probe_duration(output);
@@ -138,7 +164,7 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
 
     std::filesystem::path input_path = *source;
     double read_start = clip.start;
-    double read_duration = std::max(0.05, clip.end - clip.start);
+    double read_duration = std::max(0.05, effective_end - clip.start);
     double output_duration = (clip.kind == ClipKind::Photo) ? std::max(0.5, clip.duration) : (read_duration / speed);
 
     if (stabilize) {
@@ -216,26 +242,36 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
             }
 
             std::string active_trf_stamp = file_fingerprint(trf_path);
+            std::string win_unsharp = (config.short_side > 540 && !d.unsharp_filter.empty())
+                ? (d.unsharp_filter + ",")
+                : "";
+            std::string win_scale_flags = window_side ? d.scale_flags_low : "";
             window_mp4 = window_directory / std::format(
                 "w_{}_{}.mp4", sub_key,
-                hash12(std::format("v3|{}|{}|{}|{}|{}|{}x{}{}",
+                hash12(std::format("v4|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}x{}{}",
                                    source_stamp, active_trf_stamp, active_gimbal.cache_key(),
+                                   win_config.fps, d.vidstab_crop, d.vidstab_interpol, win_unsharp, win_scale_flags,
                                    win_config.codec,
-                                   (win_config.codec == "qsv" && !win_config.qsv_icq) ? 0 : win_config.crf,
+                                   (win_config.codec == "qsv" && !win_config.qsv_icq)
+                                       ? std::format("vbr:{}:{}", format_number(win_config.qsv_intermediate_mbps, 1), win_config.qsv_intermediate_max_mbps)
+                                       : std::format("crf:{}:{}:{}", win_config.crf, win_config.intermediate_crf_delta, win_config.intermediate_crf_min),
                                    win_config.width, win_config.height,
                                    win_config.qsv_icq ? "|icq" : "")));
 
             if (!is_valid_file(window_mp4, 2000)) {
 
                 std::string scale_filter = window_side
-                    ? std::format("scale={}:flags=fast_bilinear,",
-                                  vertical ? std::format("{}:-2", window_side) : std::format("-2:{}", window_side))
+                    ? std::format("scale={}:flags={},",
+                                  vertical ? std::format("{}:-2", window_side) : std::format("-2:{}", window_side),
+                                  d.scale_flags_low)
                     : "";
                 std::string video_filter = std::format(
-                    "fps=30,vidstabtransform=input={}:tripod=1:optzoom=0:zoom={}:crop=black:interpol=bicubic,{}trim=start={}:duration={},setpts=PTS-STARTPTS,{}setsar=1",
+                    "fps={},vidstabtransform=input={}:tripod=1:optzoom=0:zoom={}:crop={}:interpol={},{}trim=start={}:duration={},setpts=PTS-STARTPTS,{}setsar=1",
+                    win_config.fps,
                     escape_filter(to_utf8(trf_path.filename())),
                     format_number(active_gimbal.zoom, 1),
-                    config.short_side > 540 ? "unsharp=5:5:0.4:3:3:0.0," : "",
+                    d.vidstab_crop, d.vidstab_interpol,
+                    win_unsharp,
                     format_number(window.pre_pad),
                     format_number(window.keep_duration),
                     scale_filter);
@@ -243,7 +279,8 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
                 auto temp = window_mp4;
                 temp += ".tmp.mp4";
                 auto status = encode_video({
-                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning", "-threads", "3",
+                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+                    "-threads", std::to_string(d.threads_clip),
                     "-ss", format_number(window.decode_start),
                     "-t", format_number(window.decode_duration),
                     "-i", to_utf8(*source),
@@ -261,15 +298,15 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
     std::string speed_filter = (clip.kind == ClipKind::Video && std::abs(speed - 1.0) > 1e-3)
         ? std::format("setpts=(PTS-STARTPTS)/{},", format_number(speed, 4))
         : "setpts=PTS-STARTPTS,";
-    std::string blur_filter = (clip.kind == ClipKind::Video && speed >= 2.5 && config.short_side > 240)
-        ? "tblend=all_mode=average,"
-        : "";
     std::string custom_filter = clip.filter.empty() ? "" : (clip.filter + ",");
-    std::string pre_filter = speed_filter + blur_filter + "fps=30,setpts=PTS-STARTPTS," + custom_filter;
+    std::string pre_filter = std::format("{}{}fps={},setpts=PTS-STARTPTS,{}",
+                                         speed_filter, blur_filter, config.fps, custom_filter);
     std::string fade_filter = build_video_fade(clip.fade_in, clip.fade_out, output_duration);
-    std::string scale_flags = config.short_side > 540 ? "flags=lanczos" : "flags=fast_bilinear";
 
-    std::vector<std::string> command = {"ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning", "-threads", "3"};
+    std::vector<std::string> command = {
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+        "-threads", std::to_string(d.threads_clip)
+    };
     if (clip.kind == ClipKind::Photo) {
         command.insert(command.end(), {"-loop", "1", "-t", format_number(output_duration), "-i", to_utf8(input_path)});
     } else {
@@ -279,38 +316,41 @@ Result<RenderedClip> render_video_clip(const Workspace& workspace,
     if (layout == "journal") {
         double scale_factor = config.height / 1080.0;
         int border = std::max(1, int(std::lround(2.0 * scale_factor)));
-        int frame_h = std::min(config.height - 2 * border, std::max(12, int(std::lround(980.0 * scale_factor / 2.0)) * 2));
+        int frame_h = std::min(config.height - 2 * border, std::max(12, int(std::lround(double(d.journal_frame_h) * scale_factor / 2.0)) * 2));
         int frame_w = std::min(config.width - 2 * border, std::max(12, int(std::lround(frame_h * 9.0 / 16.0 / 2.0)) * 2));
-        int pos_x = std::min(config.width - (frame_w + 2 * border), std::max(0, int(std::lround(180.0 * scale_factor))));
+        int pos_x = std::min(config.width - (frame_w + 2 * border), std::max(0, int(std::lround(double(d.journal_pos_x) * scale_factor))));
         int pos_y = std::max(0, (config.height - (frame_h + 2 * border)) / 2);
 
         std::string graph = std::format(
-            "color=c=#181B19:s={}x{}:r=30:d={}[bg];[0:v]{}scale={}:{}:force_original_aspect_ratio=increase:{},crop={}:{},pad={}:{}:{}:{}:color=#D8D1C2[fg];[bg][fg]overlay={}:{}:shortest=1,fps=30,setsar=1{}[v]",
-            config.width, config.height, format_number(output_duration),
+            "color=c={}:s={}x{}:r={}:d={}[bg];[0:v]{}scale={}:{}:force_original_aspect_ratio=increase:{},crop={}:{},pad={}:{}:{}:{}:color={}[fg];[bg][fg]overlay={}:{}:shortest=1,fps={},setsar=1{}[v]",
+            d.journal_bg, config.width, config.height, config.fps, format_number(output_duration),
             pre_filter, frame_w, frame_h, scale_flags, frame_w, frame_h,
-            frame_w + 2 * border, frame_h + 2 * border, border, border, pos_x, pos_y, fade_filter);
+            frame_w + 2 * border, frame_h + 2 * border, border, border, d.journal_border,
+            pos_x, pos_y, config.fps, fade_filter);
         command.insert(command.end(), {"-filter_complex", graph, "-map", "[v]"});
     } else if (layout == "blur") {
         double scale_factor = config.height / 1080.0;
         int border = std::max(1, int(std::lround(2.0 * scale_factor)));
-        int frame_w = std::min(config.width - 2 * border, std::max(12, int(std::lround(760.0 * scale_factor / 2.0)) * 2));
+        int frame_w = std::min(config.width - 2 * border, std::max(12, int(std::lround(double(d.blur_frame_w) * scale_factor / 2.0)) * 2));
         int pos_x = std::max(0, (config.width - (frame_w + 2 * border)) / 2);
         int blur_w = config.short_side <= 240 ? 64 : 120;
         int blur_h = config.short_side <= 240 ? 36 : 68;
+        std::string bg_fx = d.blur_bg_filter.empty() ? "" : (d.blur_bg_filter + ",");
 
         std::string graph = std::format(
             "[0:v]{}split=2[b0][f0];"
-            "[b0]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},boxblur=4:2,eq=brightness=-0.22:saturation=0.45:contrast=0.88,scale={}:{}:flags=bilinear,setsar=1[bg];"
-            "[f0]scale={}:{}:force_original_aspect_ratio=increase:{},crop={}:{},pad={}:{}:{}:0:color=#2E3238[fg];"
-            "[bg][fg]overlay={}:0:shortest=1,fps=30,setsar=1{}[v]",
-            pre_filter, blur_w, blur_h, blur_w, blur_h, config.width, config.height,
+            "[b0]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},{}"
+            "scale={}:{}:flags=bilinear,setsar=1[bg];"
+            "[f0]scale={}:{}:force_original_aspect_ratio=increase:{},crop={}:{},pad={}:{}:{}:0:color={}[fg];"
+            "[bg][fg]overlay={}:0:shortest=1,fps={},setsar=1{}[v]",
+            pre_filter, blur_w, blur_h, blur_w, blur_h, bg_fx, config.width, config.height,
             frame_w, config.height, scale_flags, frame_w, config.height,
-            frame_w + 2 * border, config.height, border, pos_x, fade_filter);
+            frame_w + 2 * border, config.height, border, d.blur_border, pos_x, config.fps, fade_filter);
         command.insert(command.end(), {"-filter_complex", graph, "-map", "[v]"});
     } else {
         std::string video_filter = std::format(
-            "{}scale={}:{}:force_original_aspect_ratio=increase:{},crop={}:{},fps=30,setsar=1{}",
-            pre_filter, config.width, config.height, scale_flags, config.width, config.height, fade_filter);
+            "{}scale={}:{}:force_original_aspect_ratio=increase:{},crop={}:{},fps={},setsar=1{}",
+            pre_filter, config.width, config.height, scale_flags, config.width, config.height, config.fps, fade_filter);
         command.insert(command.end(), {"-vf", video_filter});
     }
 
@@ -337,11 +377,13 @@ Result<std::filesystem::path> render_audio_clip(const Workspace& workspace,
     auto source = workspace.resolve_media(clip.source);
     if (!source) return fail(std::move(source.error()));
 
+    const auto& d = workspace.defaults;
     double speed = std::max(0.25, clip.speed);
     double read_duration = std::max(0.05, clip.end - clip.start);
-    double gain_db = clip.gain_db.value_or(speed > 1.5 ? -24.0 : 0.0);
+    double gain_db = clip.gain_db.value_or(speed > d.audio_fast_speed_threshold ? d.audio_fast_gain_db : 0.0);
     double fade_in = std::min(target_duration, std::max(0.025, clip.fade_in));
     double fade_out = std::min(target_duration, std::max(0.03, clip.fade_out));
+    bool apply_polish = (speed <= 1.2 && clip.polish_audio && !d.audio_polish_filter.empty());
 
     std::string censor_key;
     for (const auto& censor : clip.censors) {
@@ -356,7 +398,7 @@ Result<std::filesystem::path> render_audio_clip(const Workspace& workspace,
                            format_number(clip.start, 2),
                            format_number(read_duration, 2),
                            format_number(speed, 3),
-                           clip.polish_audio ? 1 : 0,
+                           apply_polish ? d.audio_polish_filter : "0",
                            format_number(gain_db, 1),
                            format_number(target_duration, 2),
                            format_number(fade_in, 3),
@@ -379,12 +421,8 @@ Result<std::filesystem::path> render_audio_clip(const Workspace& workspace,
         filters.push_back("asetpts=PTS-STARTPTS");
     }
 
-    if (speed <= 1.2 && clip.polish_audio) {
-        filters.insert(filters.end(), {
-            "highpass=f=85",
-            "afftdn=nr=10:nf=-28",
-            "acompressor=threshold=-20dB:ratio=3:attack=10:release=150:makeup=2.5dB"
-        });
+    if (apply_polish) {
+        filters.push_back(d.audio_polish_filter);
     }
     if (std::abs(gain_db) > 0.05) {
         filters.push_back("volume=" + format_signed(gain_db) + "dB");
@@ -432,15 +470,17 @@ Result<std::filesystem::path> render_voiceover_clip(const Workspace& workspace,
                                                     const VoiceoverEntry& entry,
                                                     const std::filesystem::path& source,
                                                     const std::filesystem::path& audio_directory) {
-    if (!entry.polish) return source;
+    const auto& d = workspace.defaults;
+    if (!entry.polish || d.audio_polish_filter.empty()) return source;
 
     std::string stamp = file_fingerprint(source);
 
     auto output = audio_directory / std::format(
         "voiceover_{}.wav",
-        hash12(std::format("{}|{}|{}|{}",
+        hash12(std::format("{}|{}|{}|{}|{}",
                            workspace.media_key(source),
                            stamp,
+                           d.audio_polish_filter,
                            format_number(entry.source_start, 2),
                            format_number(entry.duration, 2))));
     if (is_valid_file(output)) return output;
@@ -457,8 +497,7 @@ Result<std::filesystem::path> render_voiceover_clip(const Workspace& workspace,
     auto temp = output;
     temp += ".tmp.wav";
     command.insert(command.end(), {
-        "-vn", "-af",
-        "asetpts=PTS-STARTPTS,highpass=f=85,afftdn=nr=10:nf=-28,acompressor=threshold=-20dB:ratio=3:attack=10:release=150:makeup=2.5dB",
+        "-vn", "-af", "asetpts=PTS-STARTPTS," + d.audio_polish_filter,
         "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
         to_utf8(temp)
     });
@@ -469,21 +508,25 @@ Result<std::filesystem::path> render_voiceover_clip(const Workspace& workspace,
     return output;
 }
 
-std::string build_loudnorm_filter(const std::filesystem::path& mix_wav) {
+std::string build_loudnorm_filter(const std::filesystem::path& mix_wav, const EngineDefaults& d) {
+    std::string base = std::format("loudnorm=I={}:TP={}:LRA={}",
+                                   format_number(d.loudnorm_i, 1),
+                                   format_number(d.loudnorm_tp, 1),
+                                   format_number(d.loudnorm_lra, 1));
     std::string log_output;
     auto code = run_process({
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info",
         "-i", to_utf8(mix_wav),
-        "-af", "loudnorm=I=-14:TP=-1.5:LRA=9:print_format=json",
+        "-af", base + ":print_format=json",
         "-f", "null", "-"
     }, {}, true, &log_output, nullptr);
 
-    if (!code || *code != 0) return "loudnorm=I=-14:TP=-1.5:LRA=9";
+    if (!code || *code != 0) return base;
 
     auto brace_open = log_output.rfind('{');
     auto brace_close = log_output.rfind('}');
     if (brace_open == std::string::npos || brace_close == std::string::npos || brace_close <= brace_open) {
-        return "loudnorm=I=-14:TP=-1.5:LRA=9";
+        return base;
     }
     std::string_view json(log_output.data() + brace_open, brace_close - brace_open + 1);
 
@@ -508,11 +551,12 @@ std::string build_loudnorm_filter(const std::filesystem::path& mix_wav) {
     auto in_thresh = read_metric("input_thresh");
     auto offset = read_metric("target_offset");
     if (!in_i || !in_tp || !in_lra || !in_thresh || !offset || *in_i <= -70.0) {
-        return "loudnorm=I=-14:TP=-1.5:LRA=9";
+        return base;
     }
 
     return std::format(
-        "loudnorm=I=-14:TP=-1.5:LRA=9:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+        "{}:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+        base,
         format_number(*in_i, 2),
         format_number(*in_tp, 2),
         format_number(*in_lra, 2),
@@ -606,12 +650,13 @@ export Status run_scan(const Workspace& workspace, const std::vector<std::string
 }
 
 export Status run_render(const Workspace& workspace, const std::vector<std::string>& arguments) {
+    const auto& d = workspace.defaults;
     std::string script_argument = workspace.config.default_script;
-    std::string resolution = "360p";
+    std::string resolution = workspace.defaults.default_resolution;
     std::string codec = "auto";
     int stabilize_override = -1;
     int crf_override = -1;
-    int workers = 4;
+    int workers = d.workers_x264;
     bool workers_explicit = false;
 
     for (std::size_t i = 2; i < arguments.size(); ++i) {
@@ -655,12 +700,12 @@ export Status run_render(const Workspace& workspace, const std::vector<std::stri
 
     auto start_clock = std::chrono::steady_clock::now();
     std::string target_name = to_utf8(script_path.stem());
-    auto document = load_script(script_path, workspace.config.speakers);
+    auto document = load_script(script_path, workspace.config.speakers, d);
     if (!document) return fail(std::move(document.error()));
     if (document->clips.empty()) return fail("Script contains no clips");
 
     bool portrait = (document->aspect == "9:16");
-    auto config = build_render_config(resolution, portrait, stabilize_override, codec, crf_override, workers);
+    auto config = build_render_config(resolution, portrait, stabilize_override, codec, crf_override, workers, d);
     if (!config) return fail(std::move(config.error()));
 
     if (config->codec == "qsv") {
@@ -676,7 +721,7 @@ export Status run_render(const Workspace& workspace, const std::vector<std::stri
         }
     }
     if (!workers_explicit && config->codec == "qsv") {
-        config->workers = 2;
+        config->workers = d.workers_qsv;
     }
 
     auto cuts_directory = workspace.work_directory / ("cuts_" + config->tag);
@@ -749,6 +794,11 @@ export Status run_render(const Workspace& workspace, const std::vector<std::stri
     mix_spec.duration = cursor;
     mix_spec.duck_db = document->audio.duck_db;
     mix_spec.threshold_db = document->audio.threshold_db;
+    mix_spec.attack_ms = d.audio_attack_ms;
+    mix_spec.release_ms = d.audio_release_ms;
+    mix_spec.ceiling_db = d.audio_ceiling_db;
+    mix_spec.rms_ms = d.audio_rms_ms;
+    mix_spec.lookahead_ms = d.audio_lookahead_ms;
 
     for (std::size_t i = 0; i < timeline.size(); ++i) {
         if (!audio_paths[i].empty()) {
@@ -765,12 +815,13 @@ export Status run_render(const Workspace& workspace, const std::vector<std::stri
     for (std::size_t job = 0; job < voiceover_jobs.size(); ++job) {
         const auto& entry = document->voiceovers[voiceover_jobs[job].first];
         std::size_t clip_idx = index_by_id[entry.clip_id];
+        bool voiceover_polished = entry.polish && !d.audio_polish_filter.empty();
         mix_spec.clips.push_back({
             AudioBus::Dialogue,
             to_utf8(voiceover_paths[job]),
             timeline[clip_idx].start + std::max(0.0, entry.start),
-            entry.polish ? 0.0 : entry.source_start,
-            entry.polish ? 0.0 : entry.duration,
+            voiceover_polished ? 0.0 : entry.source_start,
+            voiceover_polished ? 0.0 : entry.duration,
             entry.gain_db,
             entry.fade_in,
             entry.fade_out
@@ -836,7 +887,7 @@ export Status run_render(const Workspace& workspace, const std::vector<std::stri
         ? 1080
         : int(std::lround(1080.0 * config->height / std::max(1, config->width)));
 
-    auto event_count = write_subtitles(timeline, *document, workspace.config, play_width, play_height, ass_path, srt_path);
+    auto event_count = write_subtitles(timeline, *document, workspace.config, d, play_width, play_height, ass_path, srt_path);
     if (!event_count) return fail(std::move(event_count.error()));
 
     std::string concat_manifest;
@@ -867,13 +918,14 @@ export Status run_render(const Workspace& workspace, const std::vector<std::stri
     auto final_temp = build_directory / (target_name + suffix + ".tmp.mp4");
 
     std::vector<std::string> final_command = {
-        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning", "-threads", "6",
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning",
+        "-threads", std::to_string(d.threads_final),
         "-i", to_utf8(concat_mp4), "-i", to_utf8(mix_wav),
         "-vf", "ass=" + escape_filter(to_utf8(ass_path.filename())),
         "-map", "0:v:0", "-map", "1:a:0"
     };
     if (config->loudnorm) {
-        final_command.insert(final_command.end(), {"-af", build_loudnorm_filter(mix_wav)});
+        final_command.insert(final_command.end(), {"-af", build_loudnorm_filter(mix_wav, d)});
     }
     final_command.insert(final_command.end(), {
         "-c:a", "aac", "-b:a", config->audio_bitrate, "-ar", "48000", "-ac", "2", "-movflags", "+faststart"
@@ -893,7 +945,7 @@ export Status run_render(const Workspace& workspace, const std::vector<std::stri
     return {};
 }
 
-export Status run_mix_audio(const std::vector<std::string>& arguments) {
+export Status run_mix_audio(const Workspace& workspace, const std::vector<std::string>& arguments) {
     if (arguments.size() < 4) {
         return fail("Usage: engine mix-audio <mix.txt> <output.wav>");
     }
@@ -901,7 +953,15 @@ export Status run_mix_audio(const std::vector<std::string>& arguments) {
     auto content = read_text(to_path(arguments[2]));
     if (!content) return fail(std::move(content.error()));
 
+    const auto& d = workspace.defaults;
     MixSpec spec;
+    spec.duck_db = d.audio_duck_db;
+    spec.threshold_db = d.audio_threshold_db;
+    spec.attack_ms = d.audio_attack_ms;
+    spec.release_ms = d.audio_release_ms;
+    spec.ceiling_db = d.audio_ceiling_db;
+    spec.rms_ms = d.audio_rms_ms;
+    spec.lookahead_ms = d.audio_lookahead_ms;
     std::istringstream stream(*content);
     int line_number = 0;
 

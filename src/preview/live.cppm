@@ -14,8 +14,6 @@ import core.system;
 import media.project;
 import media.gimbal;
 
-constexpr std::uint64_t MaximumPreviewBytes = 1536ULL << 20;
-constexpr auto FrameStep = std::chrono::microseconds(33333);
 constexpr double RadiansToDegrees = 180.0 / std::numbers::pi;
 
 int next_power_of_two(int value) {
@@ -65,11 +63,13 @@ struct LiveSession {
                 nudge_angle[i] += delta_angle;
             }
         } else {
+            int radius = workspace ? workspace->defaults.live_nudge_radius : 25;
+            double sigma2 = workspace ? std::max(1.0, workspace->defaults.live_nudge_sigma2) : 200.0;
             int center = frame_offset + int(current_frame);
-            for (int offset = -25; offset <= 25; ++offset) {
+            for (int offset = -radius; offset <= radius; ++offset) {
                 int index = center + offset;
                 if (index >= 0 && index < int(nudge_x.size())) {
-                    double weight = std::exp(-double(offset * offset) / 200.0);
+                    double weight = std::exp(-double(offset * offset) / sigma2);
                     nudge_x[std::size_t(index)] += delta_x * weight;
                     nudge_y[std::size_t(index)] += delta_y * weight;
                     nudge_angle[std::size_t(index)] += delta_angle * weight;
@@ -250,12 +250,36 @@ LRESULT CALLBACK live_window_proc(HWND window_handle, UINT message, WPARAM wpara
             case 'G':
                 session->show_grid = !session->show_grid;
                 break;
-            case 'J': session->apply_nudge(8.0, 0.0, 0.0, shift); break;
-            case 'L': session->apply_nudge(-8.0, 0.0, 0.0, shift); break;
-            case 'I': session->apply_nudge(0.0, 8.0, 0.0, shift); break;
-            case 'K': session->apply_nudge(0.0, -8.0, 0.0, shift); break;
-            case 'U': session->apply_nudge(0.0, 0.0, 0.006, shift); break;
-            case 'O': session->apply_nudge(0.0, 0.0, -0.006, shift); break;
+            case 'J': {
+                double xy_step = session->workspace->defaults.live_nudge_xy_step;
+                session->apply_nudge(xy_step, 0.0, 0.0, shift);
+                break;
+            }
+            case 'L': {
+                double xy_step = session->workspace->defaults.live_nudge_xy_step;
+                session->apply_nudge(-xy_step, 0.0, 0.0, shift);
+                break;
+            }
+            case 'I': {
+                double xy_step = session->workspace->defaults.live_nudge_xy_step;
+                session->apply_nudge(0.0, xy_step, 0.0, shift);
+                break;
+            }
+            case 'K': {
+                double xy_step = session->workspace->defaults.live_nudge_xy_step;
+                session->apply_nudge(0.0, -xy_step, 0.0, shift);
+                break;
+            }
+            case 'U': {
+                double a_step = session->workspace->defaults.live_nudge_angle_step;
+                session->apply_nudge(0.0, 0.0, a_step, shift);
+                break;
+            }
+            case 'O': {
+                double a_step = session->workspace->defaults.live_nudge_angle_step;
+                session->apply_nudge(0.0, 0.0, -a_step, shift);
+                break;
+            }
             case '0':
                 std::ranges::fill(session->nudge_x, 0.0);
                 std::ranges::fill(session->nudge_y, 0.0);
@@ -287,7 +311,12 @@ export Status run_live(const Workspace& workspace, const std::vector<std::string
     if (!end_time) return fail(std::move(end_time.error()));
     if (*end_time <= *start_time) return fail("End time must be greater than start time");
 
-    int preview_side = 360;
+    const auto& d = workspace.defaults;
+    const int fps = std::clamp(d.fps, 1, 240);
+    const auto frame_step = std::chrono::microseconds(std::llround(1000000.0 / double(fps)));
+    const std::uint64_t max_preview_bytes = std::uint64_t(std::max(64, d.live_max_ram_mb)) << 20;
+
+    int preview_side = std::clamp(d.live_resolution, 120, 720);
     for (std::size_t i = 5; i < arguments.size(); ++i) {
         const std::string& arg = arguments[i];
         if (arg == "--resolution" || arg == "-r") {
@@ -321,7 +350,7 @@ export Status run_live(const Workspace& workspace, const std::vector<std::string
     session.config_output = workspace.trf_gimbal_directory / ("w_" + window->key + ".cfg");
     session.nudge_output = workspace.trf_gimbal_directory / ("w_" + window->key + ".nudge");
 
-    auto loaded_settings = load_gimbal_settings(session.config_output);
+    auto loaded_settings = load_gimbal_settings(session.config_output, default_gimbal_settings(d));
     if (!loaded_settings) return fail(std::move(loaded_settings.error()));
     session.gimbal = *loaded_settings;
 
@@ -333,7 +362,7 @@ export Status run_live(const Workspace& workspace, const std::vector<std::string
                                    session.nudge_x, session.nudge_y, session.nudge_angle);
 
     double relative_start = std::max(0.0, *start_time - window->decode_start);
-    session.frame_offset = std::max(0, int(std::lround(relative_start * 30.0)));
+    session.frame_offset = std::max(0, int(std::lround(relative_start * double(fps))));
     double aspect = double(media->width) / std::max(1, media->height);
 
     auto apply_preview_size = [&](int side) {
@@ -343,17 +372,17 @@ export Status run_live(const Workspace& workspace, const std::vector<std::string
     apply_preview_size(preview_side);
 
     while (preview_side > 120 &&
-           std::uint64_t(std::ceil((*end_time - *start_time) * 30.0)) *
-           std::uint64_t(session.preview_width) * std::uint64_t(session.preview_height) * 3ULL > MaximumPreviewBytes) {
+           std::uint64_t(std::ceil((*end_time - *start_time) * double(fps))) *
+           std::uint64_t(session.preview_width) * std::uint64_t(session.preview_height) * 3ULL > max_preview_bytes) {
         preview_side = std::max(120, preview_side - 60);
         apply_preview_size(preview_side);
     }
 
     // Decode from the exact window anchor used by vidstabdetect to prevent VFR frame drift.
     std::string filter = std::format(
-        "fps=30,trim=start={}:duration={},setpts=PTS-STARTPTS,scale={}:{}:flags=fast_bilinear",
-        format_number(relative_start), format_number(*end_time - *start_time),
-        session.preview_width, session.preview_height);
+        "fps={},trim=start={}:duration={},setpts=PTS-STARTPTS,scale={}:{}:flags={}",
+        fps, format_number(relative_start), format_number(*end_time - *start_time),
+        session.preview_width, session.preview_height, d.scale_flags_low);
 
     auto decoded_rgb = capture_bytes({
         "ffmpeg", "-v", "error", "-nostdin",
@@ -385,10 +414,10 @@ export Status run_live(const Workspace& workspace, const std::vector<std::string
     window_class.lpszClassName = L"EngineLiveWindow";
     RegisterClassW(&window_class);
 
-    int window_width = media->vertical ? 500 : 960;
+    int window_width = media->vertical ? d.live_window_width_portrait : d.live_window_width_landscape;
     int window_height = int(std::lround(window_width / aspect));
-    if (window_height > 840) {
-        window_height = 840;
+    if (window_height > d.live_window_max_height) {
+        window_height = d.live_window_max_height;
         window_width = int(std::lround(window_height * aspect));
     }
     RECT window_rect{0, 0, window_width, window_height};
@@ -479,10 +508,10 @@ export Status run_live(const Workspace& workspace, const std::vector<std::string
 
         auto now = std::chrono::steady_clock::now();
         if (session.playing) {
-            if (now - next_tick >= FrameStep) {
+            if (now - next_tick >= frame_step) {
                 session.current_frame = (session.current_frame + 1) % session.frame_count;
-                next_tick += FrameStep;
-                if (now - next_tick > FrameStep * 4) next_tick = now;
+                next_tick += frame_step;
+                if (now - next_tick > frame_step * 4) next_tick = now;
                 session.needs_redraw = true;
             }
         } else {
@@ -492,7 +521,7 @@ export Status run_live(const Workspace& workspace, const std::vector<std::string
         if (!session.needs_redraw) {
             if (session.playing) {
                 auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    next_tick + FrameStep - now).count();
+                    next_tick + frame_step - now).count();
                 DWORD wait_ms = DWORD(std::clamp<long long>(remaining_ms, 1, 16));
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT);
             }

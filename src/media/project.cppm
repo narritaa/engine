@@ -4,6 +4,110 @@ import std;
 import core.text;
 import core.system;
 
+export struct EngineDefaults {
+    // 1. Video / FPS / Filters
+    int fps = 30;
+    std::string scale_flags_low = "fast_bilinear";
+    std::string scale_flags_high = "lanczos";
+    std::string unsharp_filter = "unsharp=5:5:0.4:3:3:0.0";
+    double speed_blur_threshold = 2.5;
+    std::string speed_blur_filter = "tblend=all_mode=average";
+
+    // 2. Gimbal & vidstab
+    int gimbal_radius = 55;
+    double gimbal_shift = 170.0;
+    double gimbal_angle = 0.08;
+    double gimbal_strength = 1.0;
+    double gimbal_zoom = 14.0;
+    int vidstab_shakiness = 10;
+    int vidstab_accuracy = 15;
+    int vidstab_stepsize = 6;
+    std::string vidstab_interpol = "bicubic";
+    std::string vidstab_crop = "black";
+    double motion_margin = 0.8;
+    double motion_pad = 1.0;
+
+    // 3. Encode profiles & resources
+    std::string default_resolution = "360p";
+    std::string low_codec = "x264";
+    std::string low_preset = "ultrafast";
+    int low_crf = 30;
+    std::string low_audio_bitrate = "96k";
+    bool low_stabilize = false;
+    std::string mid_codec = "x264";
+    std::string mid_preset = "ultrafast";
+    int mid_crf = 24;
+    std::string mid_audio_bitrate = "128k";
+    bool mid_stabilize = true;
+    std::string high_codec = "qsv";
+    std::string high_preset = "medium";
+    int high_crf = 19;
+    std::string high_audio_bitrate = "192k";
+    bool high_stabilize = true;
+    bool high_loudnorm = true;
+    double qsv_final_mbps = 12.0;
+    double qsv_intermediate_mbps = 22.0;
+    int qsv_final_max_mbps = 28;
+    int qsv_intermediate_max_mbps = 45;
+    int intermediate_crf_delta = 4;
+    int intermediate_crf_min = 14;
+    int workers_x264 = 4;
+    int workers_qsv = 2;
+    int threads_card = 2;
+    int threads_clip = 3;
+    int threads_detect = 4;
+    int threads_final = 6;
+
+    // 4. Audio DSP & Loudnorm
+    std::string audio_polish_filter =
+        "highpass=f=85,afftdn=nr=10:nf=-28,acompressor=threshold=-20dB:ratio=3:attack=10:release=150:makeup=2.5dB";
+    double audio_fast_speed_threshold = 1.5;
+    double audio_fast_gain_db = -24.0;
+    double loudnorm_i = -14.0;
+    double loudnorm_tp = -1.5;
+    double loudnorm_lra = 9.0;
+    double audio_duck_db = -11.5;
+    double audio_threshold_db = -34.0;
+    double audio_attack_ms = 50.0;
+    double audio_release_ms = 340.0;
+    double audio_ceiling_db = -1.0;
+    double audio_rms_ms = 30.0;
+    double audio_lookahead_ms = 25.0;
+
+    // 5. Layout & ASS style
+    std::string journal_bg = "#181B19";
+    std::string journal_border = "#D8D1C2";
+    int journal_frame_h = 980;
+    int journal_pos_x = 180;
+    std::string blur_border = "#2E3238";
+    int blur_frame_w = 760;
+    std::string blur_bg_filter = "boxblur=4:2,eq=brightness=-0.22:saturation=0.45:contrast=0.88";
+    std::string font_name = "Segoe UI";
+    int sub_size_landscape = 44;
+    int sub_size_portrait = 40;
+    double sub_y_landscape = 91.0;
+    double sub_y_portrait = 80.0;
+    int note_size = 36;
+    std::string note_color = "#F2ECD9";
+    int clock_size_landscape = 36;
+    int clock_size_portrait = 34;
+    double clock_duration = 3.5;
+    int card_size_landscape = 76;
+    int card_size_portrait = 68;
+    std::string card_bg = "#181B19";
+
+    // 6. Live preview
+    int live_resolution = 360;
+    int live_max_ram_mb = 1536;
+    int live_window_width_landscape = 960;
+    int live_window_width_portrait = 500;
+    int live_window_max_height = 840;
+    int live_nudge_radius = 25;
+    double live_nudge_sigma2 = 200.0;
+    double live_nudge_xy_step = 8.0;
+    double live_nudge_angle_step = 0.006;
+};
+
 export struct ProjectConfig {
     std::string default_script = "project.txt";
     std::filesystem::path music_directory;
@@ -20,6 +124,7 @@ export struct Workspace {
     std::filesystem::path trf_gimbal_directory;
     std::filesystem::path output_directory;
     ProjectConfig config;
+    EngineDefaults defaults;
     std::vector<std::filesystem::path> search_directories;
 
     static Result<Workspace> open();
@@ -42,12 +147,19 @@ export struct RenderConfig {
     int width = 640;
     int height = 360;
     int short_side = 360;
+    int fps = 30;
     int crf = 24;
     int workers = 4;
     bool stabilize = true;
     bool loudnorm = false;
     bool custom_crf = false;
     bool qsv_icq = false;
+    double qsv_final_mbps = 12.0;
+    double qsv_intermediate_mbps = 22.0;
+    int qsv_final_max_mbps = 28;
+    int qsv_intermediate_max_mbps = 45;
+    int intermediate_crf_delta = 4;
+    int intermediate_crf_min = 14;
     std::string codec = "x264";
     std::string preset = "ultrafast";
     std::string audio_bitrate = "128k";
@@ -215,6 +327,159 @@ std::filesystem::path find_edit_directory() {
     return exe_dir;
 }
 
+export Result<bool> parse_bool_option(std::string_view value, std::string_view context) {
+    std::string low = to_lower(trim(value));
+    if (low == "1" || low == "true" || low == "yes" || low == "on") return true;
+    if (low == "0" || low == "false" || low == "no" || low == "off") return false;
+    return fail(std::format("Invalid boolean '{}' ({})", value, context));
+}
+
+Result<EngineDefaults> load_engine_defaults(const std::filesystem::path& config_path) {
+    EngineDefaults d;
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(config_path, error)) return d;
+
+    auto content = read_text(config_path);
+    if (!content) return fail(std::move(content.error()));
+
+    std::istringstream stream(*content);
+    int line_number = 0;
+    for (std::string raw_line; std::getline(stream, raw_line);) {
+        ++line_number;
+        std::string line = trim(raw_line);
+        if (line.empty() || line[0] == '#') continue;
+
+        auto equals = line.find('=');
+        if (equals == std::string::npos || equals == 0) {
+            return fail(std::format("defaults.cfg:{}: expected 'key = value'", line_number));
+        }
+
+        std::string key = to_lower(trim(std::string_view(line).substr(0, equals)));
+        std::string value = trim(std::string_view(line).substr(equals + 1));
+        std::string ctx = std::format("defaults.cfg:{} {}", line_number, key);
+
+        auto set_int = [&](int& target, int min_v, int max_v) -> Status {
+            auto parsed = parse_number<int>(value, ctx);
+            if (!parsed) return fail(std::move(parsed.error()));
+            target = std::clamp(*parsed, min_v, max_v);
+            return {};
+        };
+        auto set_double = [&](double& target, double min_v, double max_v) -> Status {
+            auto parsed = parse_number<double>(value, ctx);
+            if (!parsed) return fail(std::move(parsed.error()));
+            target = std::clamp(*parsed, min_v, max_v);
+            return {};
+        };
+        auto set_bool = [&](bool& target) -> Status {
+            auto parsed = parse_bool_option(value, ctx);
+            if (!parsed) return fail(std::move(parsed.error()));
+            target = *parsed;
+            return {};
+        };
+
+        Status st;
+        if (key == "fps") st = set_int(d.fps, 1, 240);
+        else if (key == "scale_flags_low") d.scale_flags_low = value;
+        else if (key == "scale_flags_high") d.scale_flags_high = value;
+        else if (key == "unsharp_filter") d.unsharp_filter = value;
+        else if (key == "speed_blur_threshold") st = set_double(d.speed_blur_threshold, 1.0, 100.0);
+        else if (key == "speed_blur_filter") d.speed_blur_filter = value;
+        else if (key == "gimbal_radius") st = set_int(d.gimbal_radius, 3, 300);
+        else if (key == "gimbal_shift") st = set_double(d.gimbal_shift, 0.0, 2000.0);
+        else if (key == "gimbal_angle") st = set_double(d.gimbal_angle, 0.0, 1.5);
+        else if (key == "gimbal_strength") st = set_double(d.gimbal_strength, 0.0, 2.0);
+        else if (key == "gimbal_zoom") st = set_double(d.gimbal_zoom, 0.0, 50.0);
+        else if (key == "vidstab_shakiness") st = set_int(d.vidstab_shakiness, 1, 10);
+        else if (key == "vidstab_accuracy") st = set_int(d.vidstab_accuracy, 1, 15);
+        else if (key == "vidstab_stepsize") st = set_int(d.vidstab_stepsize, 1, 32);
+        else if (key == "vidstab_interpol") d.vidstab_interpol = to_lower(value);
+        else if (key == "vidstab_crop") d.vidstab_crop = to_lower(value);
+        else if (key == "motion_margin") st = set_double(d.motion_margin, 0.0, 10.0);
+        else if (key == "motion_pad") st = set_double(d.motion_pad, 0.0, 10.0);
+        else if (key == "default_resolution") { if (!value.empty()) d.default_resolution = value; }
+        else if (key == "low_codec" || key == "mid_codec" || key == "high_codec") {
+            std::string c = to_lower(value);
+            if (c != "x264" && c != "qsv") {
+                return fail(std::format("defaults.cfg:{}: invalid codec '{}' (expected x264 or qsv)", line_number, value));
+            }
+            if (key == "low_codec") d.low_codec = std::move(c);
+            else if (key == "mid_codec") d.mid_codec = std::move(c);
+            else d.high_codec = std::move(c);
+        }
+        else if (key == "low_preset") d.low_preset = to_lower(value);
+        else if (key == "low_crf") st = set_int(d.low_crf, 0, 51);
+        else if (key == "low_audio_bitrate") d.low_audio_bitrate = value;
+        else if (key == "low_stabilize") st = set_bool(d.low_stabilize);
+        else if (key == "mid_preset") d.mid_preset = to_lower(value);
+        else if (key == "mid_crf") st = set_int(d.mid_crf, 0, 51);
+        else if (key == "mid_audio_bitrate") d.mid_audio_bitrate = value;
+        else if (key == "mid_stabilize") st = set_bool(d.mid_stabilize);
+        else if (key == "high_preset") d.high_preset = to_lower(value);
+        else if (key == "high_crf") st = set_int(d.high_crf, 0, 51);
+        else if (key == "high_audio_bitrate") d.high_audio_bitrate = value;
+        else if (key == "high_stabilize") st = set_bool(d.high_stabilize);
+        else if (key == "high_loudnorm") st = set_bool(d.high_loudnorm);
+        else if (key == "qsv_final_mbps") st = set_double(d.qsv_final_mbps, 1.0, 200.0);
+        else if (key == "qsv_intermediate_mbps") st = set_double(d.qsv_intermediate_mbps, 1.0, 200.0);
+        else if (key == "qsv_final_max_mbps") st = set_int(d.qsv_final_max_mbps, 2, 200);
+        else if (key == "qsv_intermediate_max_mbps") st = set_int(d.qsv_intermediate_max_mbps, 2, 200);
+        else if (key == "intermediate_crf_delta") st = set_int(d.intermediate_crf_delta, 0, 20);
+        else if (key == "intermediate_crf_min") st = set_int(d.intermediate_crf_min, 0, 51);
+        else if (key == "workers_x264") st = set_int(d.workers_x264, 1, 64);
+        else if (key == "workers_qsv") st = set_int(d.workers_qsv, 1, 16);
+        else if (key == "threads_card") st = set_int(d.threads_card, 1, 64);
+        else if (key == "threads_clip") st = set_int(d.threads_clip, 1, 64);
+        else if (key == "threads_detect") st = set_int(d.threads_detect, 1, 64);
+        else if (key == "threads_final") st = set_int(d.threads_final, 1, 64);
+        else if (key == "audio_polish_filter") d.audio_polish_filter = value;
+        else if (key == "audio_fast_speed_threshold") st = set_double(d.audio_fast_speed_threshold, 1.0, 100.0);
+        else if (key == "audio_fast_gain_db") st = set_double(d.audio_fast_gain_db, -80.0, 20.0);
+        else if (key == "loudnorm_i") st = set_double(d.loudnorm_i, -70.0, -5.0);
+        else if (key == "loudnorm_tp") st = set_double(d.loudnorm_tp, -9.0, 0.0);
+        else if (key == "loudnorm_lra") st = set_double(d.loudnorm_lra, 1.0, 50.0);
+        else if (key == "audio_duck_db") st = set_double(d.audio_duck_db, -60.0, 0.0);
+        else if (key == "audio_threshold_db") st = set_double(d.audio_threshold_db, -90.0, 0.0);
+        else if (key == "audio_attack_ms") st = set_double(d.audio_attack_ms, 1.0, 2000.0);
+        else if (key == "audio_release_ms") st = set_double(d.audio_release_ms, 1.0, 5000.0);
+        else if (key == "audio_ceiling_db") st = set_double(d.audio_ceiling_db, -20.0, 0.0);
+        else if (key == "audio_rms_ms") st = set_double(d.audio_rms_ms, 1.0, 500.0);
+        else if (key == "audio_lookahead_ms") st = set_double(d.audio_lookahead_ms, 0.0, 500.0);
+        else if (key == "journal_bg") d.journal_bg = value;
+        else if (key == "journal_border") d.journal_border = value;
+        else if (key == "journal_frame_h") st = set_int(d.journal_frame_h, 64, 1080);
+        else if (key == "journal_pos_x") st = set_int(d.journal_pos_x, 0, 1920);
+        else if (key == "blur_border") d.blur_border = value;
+        else if (key == "blur_frame_w") st = set_int(d.blur_frame_w, 64, 1920);
+        else if (key == "blur_bg_filter") d.blur_bg_filter = value;
+        else if (key == "font_name") { if (!value.empty()) d.font_name = value; }
+        else if (key == "sub_size_landscape") st = set_int(d.sub_size_landscape, 8, 200);
+        else if (key == "sub_size_portrait") st = set_int(d.sub_size_portrait, 8, 200);
+        else if (key == "sub_y_landscape") st = set_double(d.sub_y_landscape, 5.0, 99.0);
+        else if (key == "sub_y_portrait") st = set_double(d.sub_y_portrait, 5.0, 99.0);
+        else if (key == "note_size") st = set_int(d.note_size, 8, 200);
+        else if (key == "note_color") d.note_color = value;
+        else if (key == "clock_size_landscape") st = set_int(d.clock_size_landscape, 8, 200);
+        else if (key == "clock_size_portrait") st = set_int(d.clock_size_portrait, 8, 200);
+        else if (key == "clock_duration") st = set_double(d.clock_duration, 0.2, 60.0);
+        else if (key == "card_size_landscape") st = set_int(d.card_size_landscape, 8, 300);
+        else if (key == "card_size_portrait") st = set_int(d.card_size_portrait, 8, 300);
+        else if (key == "card_bg") d.card_bg = value;
+        else if (key == "live_resolution") st = set_int(d.live_resolution, 120, 720);
+        else if (key == "live_max_ram_mb") st = set_int(d.live_max_ram_mb, 64, 16384);
+        else if (key == "live_window_width_landscape") st = set_int(d.live_window_width_landscape, 240, 3840);
+        else if (key == "live_window_width_portrait") st = set_int(d.live_window_width_portrait, 200, 2160);
+        else if (key == "live_window_max_height") st = set_int(d.live_window_max_height, 240, 2160);
+        else if (key == "live_nudge_radius") st = set_int(d.live_nudge_radius, 1, 300);
+        else if (key == "live_nudge_sigma2") st = set_double(d.live_nudge_sigma2, 1.0, 100000.0);
+        else if (key == "live_nudge_xy_step") st = set_double(d.live_nudge_xy_step, 0.5, 200.0);
+        else if (key == "live_nudge_angle_step") st = set_double(d.live_nudge_angle_step, 0.0005, 0.2);
+        else return fail(std::format("defaults.cfg:{}: unknown key '{}'", line_number, key));
+
+        if (!st) return fail(std::move(st.error()));
+    }
+    return d;
+}
+
 Result<Workspace> Workspace::open() {
     Workspace workspace;
     workspace.edit_directory = find_edit_directory();
@@ -229,6 +494,18 @@ Result<Workspace> Workspace::open() {
     auto loaded = load_project_config(workspace.edit_directory / "project.cfg", workspace.root_directory);
     if (!loaded) return fail(std::move(loaded.error()));
     workspace.config = std::move(*loaded);
+
+    std::error_code cfg_err;
+    auto defaults_path = workspace.edit_directory / "defaults.cfg";
+    if (!std::filesystem::is_regular_file(defaults_path, cfg_err)) {
+        auto exe_defaults = executable_directory() / "defaults.cfg";
+        if (std::filesystem::is_regular_file(exe_defaults, cfg_err)) {
+            defaults_path = exe_defaults;
+        }
+    }
+    auto loaded_defaults = load_engine_defaults(defaults_path);
+    if (!loaded_defaults) return fail(std::move(loaded_defaults.error()));
+    workspace.defaults = std::move(*loaded_defaults);
 
     for (const auto& folder : workspace.config.media_directories) {
         workspace.search_directories.push_back(
@@ -512,9 +789,17 @@ export Result<RenderConfig> build_render_config(std::string_view resolution,
                                                 int stabilize_override,
                                                 std::string_view codec_override,
                                                 int crf_override,
-                                                int workers) {
+                                                int workers,
+                                                const EngineDefaults& defaults = {}) {
     RenderConfig config;
+    config.fps = std::clamp(defaults.fps, 1, 240);
     config.workers = std::max(1, workers);
+    config.qsv_final_mbps = defaults.qsv_final_mbps;
+    config.qsv_intermediate_mbps = defaults.qsv_intermediate_mbps;
+    config.qsv_final_max_mbps = defaults.qsv_final_max_mbps;
+    config.qsv_intermediate_max_mbps = defaults.qsv_intermediate_max_mbps;
+    config.intermediate_crf_delta = defaults.intermediate_crf_delta;
+    config.intermediate_crf_min = defaults.intermediate_crf_min;
 
     std::string text = to_lower(trim(resolution));
     int raw_width = 0;
@@ -545,24 +830,24 @@ export Result<RenderConfig> build_render_config(std::string_view resolution,
     config.short_side = std::min(config.width, config.height);
 
     if (config.short_side <= 240) {
-        config.stabilize = false;
-        config.codec = "x264";
-        config.preset = "ultrafast";
-        config.crf = 30;
-        config.audio_bitrate = "96k";
+        config.stabilize = defaults.low_stabilize;
+        config.codec = defaults.low_codec;
+        config.preset = defaults.low_preset;
+        config.crf = defaults.low_crf;
+        config.audio_bitrate = defaults.low_audio_bitrate;
     } else if (config.short_side <= 540) {
-        config.stabilize = true;
-        config.codec = "x264";
-        config.preset = "ultrafast";
-        config.crf = 24;
-        config.audio_bitrate = "128k";
+        config.stabilize = defaults.mid_stabilize;
+        config.codec = defaults.mid_codec;
+        config.preset = defaults.mid_preset;
+        config.crf = defaults.mid_crf;
+        config.audio_bitrate = defaults.mid_audio_bitrate;
     } else {
-        config.stabilize = true;
-        config.codec = "qsv";
-        config.preset = "medium";
-        config.crf = 19;
-        config.audio_bitrate = "192k";
-        config.loudnorm = true;
+        config.stabilize = defaults.high_stabilize;
+        config.codec = defaults.high_codec;
+        config.preset = defaults.high_preset;
+        config.crf = defaults.high_crf;
+        config.audio_bitrate = defaults.high_audio_bitrate;
+        config.loudnorm = defaults.high_loudnorm;
     }
 
     if (stabilize_override >= 0) config.stabilize = (stabilize_override == 1);
@@ -571,7 +856,9 @@ export Result<RenderConfig> build_render_config(std::string_view resolution,
         config.crf = crf_override;
         config.custom_crf = true;
     }
-    config.tag = std::format("{}x{}", config.width, config.height);
+    config.tag = config.fps == 30
+        ? std::format("{}x{}", config.width, config.height)
+        : std::format("{}x{}_{}fps", config.width, config.height, config.fps);
     return config;
 }
 
@@ -601,29 +888,33 @@ export Status encode_video(std::vector<std::string> command,
                            const std::filesystem::path& output_path,
                            const std::filesystem::path& working_directory,
                            std::string_view tag) {
+    int fps = std::clamp(config.fps, 1, 240);
+    std::string fps_str = std::to_string(fps);
+    std::string timescale_str = std::to_string(fps * 1000);
+
     if (config.codec == "qsv") {
         std::string qsv_preset = (config.preset == "ultrafast" || config.preset == "superfast")
             ? "veryfast"
             : config.preset;
         if (config.qsv_icq) {
             int effective_q = (!is_final && config.short_side > 540)
-                ? std::max(14, config.crf - 4)
+                ? std::max(config.intermediate_crf_min, config.crf - config.intermediate_crf_delta)
                 : config.crf;
             command.insert(command.end(), {
                 "-c:v", "h264_qsv",
                 "-global_quality", std::to_string(effective_q),
                 "-preset", qsv_preset,
                 "-pix_fmt", "nv12",
-                "-fps_mode", "cfr", "-r", "30",
-                "-video_track_timescale", "30000",
+                "-fps_mode", "cfr", "-r", fps_str,
+                "-video_track_timescale", timescale_str,
                 to_utf8(output_path)
             });
         } else {
-            double base_mbps = is_final ? 12.0 : 22.0;
-            int max_mbps = is_final ? 28 : 45;
+            double base_mbps = is_final ? config.qsv_final_mbps : config.qsv_intermediate_mbps;
+            int max_mbps = is_final ? config.qsv_final_max_mbps : config.qsv_intermediate_max_mbps;
             int megabits = std::clamp(
                 int(std::lround(base_mbps * double(config.width) * double(config.height) / 2073600.0)),
-                is_final ? 2 : 4, max_mbps);
+                is_final ? 2 : 4, std::max(4, max_mbps));
             command.insert(command.end(), {
                 "-c:v", "h264_qsv",
                 "-b:v", std::format("{}M", megabits),
@@ -631,22 +922,22 @@ export Status encode_video(std::vector<std::string> command,
                 "-bufsize", std::format("{}M", megabits * 2),
                 "-preset", qsv_preset,
                 "-pix_fmt", "nv12",
-                "-fps_mode", "cfr", "-r", "30",
-                "-video_track_timescale", "30000",
+                "-fps_mode", "cfr", "-r", fps_str,
+                "-video_track_timescale", timescale_str,
                 to_utf8(output_path)
             });
         }
     } else {
         int effective_crf = (!is_final && config.short_side > 540)
-            ? std::max(14, config.crf - 4)
+            ? std::max(config.intermediate_crf_min, config.crf - config.intermediate_crf_delta)
             : config.crf;
         command.insert(command.end(), {
             "-c:v", "libx264",
             "-preset", config.preset,
             "-crf", std::to_string(effective_crf),
             "-pix_fmt", "yuv420p",
-            "-fps_mode", "cfr", "-r", "30",
-            "-video_track_timescale", "30000",
+            "-fps_mode", "cfr", "-r", fps_str,
+            "-video_track_timescale", timescale_str,
             to_utf8(output_path)
         });
     }
