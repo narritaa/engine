@@ -1,0 +1,29 @@
+name: Build
+
+on: [push, workflow_dispatch]
+
+jobs:
+    build:
+        runs-on: windows-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: msys2/setup-msys2@v2
+              with:
+                  msystem: UCRT64
+                  update: true
+                  install: mingw-w64-ucrt-x86_64-gcc
+                  cache: true
+
+            - shell: msys2 {0}
+              run: cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
+
+            - shell: cmd
+              env:
+                  Compiler: g++
+              run: build.bat
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: engine
+                  path: build/bin/engine.exe
