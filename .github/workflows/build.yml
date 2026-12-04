@@ -6,7 +6,10 @@ jobs:
     build:
         runs-on: windows-latest
         steps:
-            - uses: actions/checkout@v4
+            - shell: cmd
+              env:
+                  TOKEN: ${{ github.token }}
+              run: git clone --depth 1 -b "%GITHUB_REF_NAME%" "https://x-access-token:%TOKEN%@github.com/%GITHUB_REPOSITORY%.git" .
 
             - uses: msys2/setup-msys2@v2
               with:
