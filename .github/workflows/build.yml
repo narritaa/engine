@@ -19,7 +19,12 @@ jobs:
                   cache: true
 
             - shell: msys2 {0}
-              run: cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
+              run: |
+                  cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
+                  f=$(echo /ucrt64/lib/gcc/x86_64-w64-mingw32/*/include/x86intrin.h)
+                  printf '#ifdef __cplusplus\nextern "C++" {\n#endif\n' | cat - "$f" > "$f.tmp"
+                  printf '\n#ifdef __cplusplus\n}\n#endif\n' >> "$f.tmp"
+                  mv "$f.tmp" "$f"
 
             - shell: cmd
               env:
