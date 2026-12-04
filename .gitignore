@@ -1,3 +1,4 @@
 .gpack/
 build/
 apply.py
+project.cfg
