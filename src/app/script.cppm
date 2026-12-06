@@ -6,24 +6,24 @@ import core.system;
 import media.project;
 import media.gimbal;
 
-export enum class ClipKind {
-    Video,
-    Photo,
-    Card
+export enum class clip_kind {
+    video,
+    photo,
+    card
 };
 
-export struct CensorSpan {
+export struct censor_span {
     double start = 0.0;
     double duration = 0.0;
 };
 
-export struct AudioSettings {
+export struct audio_settings {
     double duck_db = -11.5;
     double threshold_db = -34.0;
 };
 
-export struct Clip {
-    ClipKind kind = ClipKind::Video;
+export struct clip {
+    clip_kind kind = clip_kind::video;
     std::string id;
     std::string source;
     std::string layout = "inherit";
@@ -45,11 +45,11 @@ export struct Clip {
     bool mute_music = false;
     bool polish_audio = true;
     bool custom_gimbal = false;
-    GimbalSettings gimbal;
-    std::vector<CensorSpan> censors;
+    gimbal_settings gimbal;
+    std::vector<censor_span> censors;
 };
 
-export struct SubtitleEntry {
+export struct subtitle_entry {
     std::string clip_id;
     std::string speaker = "GROUP";
     std::string primary_text;
@@ -64,7 +64,7 @@ export struct SubtitleEntry {
     bool italic = false;
 };
 
-export struct NoteEntry {
+export struct note_entry {
     std::string clip_id;
     std::string primary_text;
     std::string secondary_text;
@@ -80,7 +80,7 @@ export struct NoteEntry {
     bool italic = false;
 };
 
-export struct MusicEntry {
+export struct music_entry {
     std::string path;
     std::string from_clip_id;
     std::string to_clip_id;
@@ -90,7 +90,7 @@ export struct MusicEntry {
     double fade_out = 1.2;
 };
 
-export struct SfxEntry {
+export struct sfx_entry {
     std::string clip_id;
     std::string path;
     double start = 0.0;
@@ -101,7 +101,7 @@ export struct SfxEntry {
     double fade_out = 0.0;
 };
 
-export struct VoiceoverEntry {
+export struct voiceover_entry {
     std::string clip_id;
     std::string path;
     double start = 0.0;
@@ -113,512 +113,447 @@ export struct VoiceoverEntry {
     bool polish = true;
 };
 
-export struct ScriptDocument {
+export struct script_document {
     std::string aspect = "16:9";
     std::string vertical_layout = "journal";
-    AudioSettings audio;
-    KeyValueMap speakers;
-    std::vector<Clip> clips;
-    std::vector<SubtitleEntry> subtitles;
-    std::vector<NoteEntry> notes;
-    std::vector<MusicEntry> music;
-    std::vector<SfxEntry> sfx;
-    std::vector<VoiceoverEntry> voiceovers;
+    audio_settings audio;
+    key_value_map speakers;
+    std::vector<clip> clips;
+    std::vector<subtitle_entry> subtitles;
+    std::vector<note_entry> notes;
+    std::vector<music_entry> music;
+    std::vector<sfx_entry> sfx;
+    std::vector<voiceover_entry> voiceovers;
 };
 
-Status apply_fade_options(const KeyValueMap& options,
-                          std::string_view location,
-                          double& fade_in,
-                          double& fade_out) {
-    if (auto found = options.find("fade_in"); found != options.end()) {
-        auto parsed = parse_number<double>(found->second, std::format("{} fade_in", location));
-        if (!parsed) return fail(std::move(parsed.error()));
-        fade_in = std::max(0.0, *parsed);
-    }
-    if (auto found = options.find("fade_out"); found != options.end()) {
-        auto parsed = parse_number<double>(found->second, std::format("{} fade_out", location));
-        if (!parsed) return fail(std::move(parsed.error()));
-        fade_out = std::max(0.0, *parsed);
-    }
+template <typename Number>
+status opt_num(const key_value_map& options,
+               std::string_view key,
+               std::string_view location,
+               Number& target,
+               bool* was_set = nullptr) {
+    auto it = options.find(std::string(key));
+    if (it == options.end()) return {};
+    auto parsed = parse_number<Number>(it->second, std::format("{} {}", location, key));
+    if (!parsed) return fail(std::move(parsed.error()));
+    target = *parsed;
+    if (was_set) *was_set = true;
     return {};
 }
 
-Status apply_audio_entry_options(const KeyValueMap& options,
+status opt_bool(const key_value_map& options,
+                std::string_view key,
+                std::string_view location,
+                bool& target) {
+    auto it = options.find(std::string(key));
+    if (it == options.end()) return {};
+    auto parsed = parse_bool(it->second, std::format("{} {}", location, key));
+    if (!parsed) return fail(std::move(parsed.error()));
+    target = *parsed;
+    return {};
+}
+
+result<std::string> parse_hex_color(std::string_view raw, std::string_view context) {
+    std::string text = trim(raw);
+    if (!text.empty() && text.front() == '#') text.erase(0, 1);
+    if (text.size() != 6 ||
+        !std::ranges::all_of(text, [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+        return fail("Invalid color '{}' ({}; expected #RRGGBB)", raw, context);
+    }
+    return "#" + to_upper(std::move(text));
+}
+
+status parse_layout(std::string_view raw, std::string_view location, bool allow_inherit, std::string& target) {
+    std::string v = to_lower(std::string(raw));
+    bool ok = (v == "journal" || v == "blur" || v == "full" || (allow_inherit && v == "inherit"));
+    if (!ok) {
+        return fail("{}: invalid layout '{}' (expected {}journal, blur, or full)",
+                    location, raw, allow_inherit ? "inherit, " : "");
+    }
+    target = std::move(v);
+    return {};
+}
+
+status apply_fade_options(const key_value_map& options, std::string_view location, double& fade_in, double& fade_out) {
+    if (auto st = opt_num(options, "fade_in", location, fade_in); !st) return st;
+    if (auto st = opt_num(options, "fade_out", location, fade_out); !st) return st;
+    fade_in = std::max(0.0, fade_in);
+    fade_out = std::max(0.0, fade_out);
+    return {};
+}
+
+status apply_audio_entry_options(const key_value_map& options,
                                  std::string_view location,
-                                 std::string_view label,
                                  double& source_start,
                                  double& duration,
                                  double& gain_db,
                                  double& fade_in,
                                  double& fade_out) {
-    if (auto found = options.find("source_start"); found != options.end()) {
-        auto parsed = parse_number<double>(found->second, std::format("{} {} source_start", location, label));
-        if (!parsed) return fail(std::move(parsed.error()));
-        source_start = std::max(0.0, *parsed);
-    }
-    if (auto found = options.find("duration"); found != options.end()) {
-        auto parsed = parse_number<double>(found->second, std::format("{} {} duration", location, label));
-        if (!parsed) return fail(std::move(parsed.error()));
-        duration = std::max(0.0, *parsed);
-    }
-    if (auto found = options.find("gain"); found != options.end()) {
-        auto parsed = parse_number<double>(found->second, std::format("{} {} gain", location, label));
-        if (!parsed) return fail(std::move(parsed.error()));
-        gain_db = *parsed;
-    }
+    if (auto st = opt_num(options, "source_start", location, source_start); !st) return st;
+    if (auto st = opt_num(options, "duration", location, duration); !st) return st;
+    if (auto st = opt_num(options, "gain", location, gain_db); !st) return st;
+    source_start = std::max(0.0, source_start);
+    duration = std::max(0.0, duration);
     return apply_fade_options(options, location, fade_in, fade_out);
 }
 
-export Result<ScriptDocument> load_script(const std::filesystem::path& path,
-                                          const KeyValueMap& default_speakers,
-                                          const EngineDefaults& defaults = {}) {
-    auto content = read_text(path);
-    if (!content) return fail(std::move(content.error()));
+void split_secondary_and_options(const std::vector<std::string>& fields,
+                                 std::size_t secondary_index,
+                                 std::initializer_list<std::string_view> allowed_keys,
+                                 std::string& secondary_text,
+                                 std::string& option_text) {
+    if (fields.size() <= secondary_index) return;
+    if (fields.size() == secondary_index + 1 && is_key_values(fields[secondary_index], allowed_keys)) {
+        option_text = fields[secondary_index];
+    } else {
+        secondary_text = fields[secondary_index];
+        if (fields.size() > secondary_index + 1) option_text = fields[secondary_index + 1];
+    }
+}
 
-    ScriptDocument document;
-    document.audio.duck_db = defaults.audio_duck_db;
-    document.audio.threshold_db = defaults.audio_threshold_db;
-    document.speakers = default_speakers;
-    if (!document.speakers.contains("GROUP")) document.speakers["GROUP"] = "#FFFFFF";
+export result<script_document> parse_script(std::string_view content,
+                                            std::string_view source_name,
+                                            const key_value_map& default_speakers,
+                                            const engine_defaults& defaults = {}) {
+    script_document doc;
+    doc.audio.duck_db = defaults.audio_duck_db;
+    doc.audio.threshold_db = defaults.audio_threshold_db;
+    doc.speakers = default_speakers;
+    if (!doc.speakers.contains("GROUP")) doc.speakers["GROUP"] = "#FFFFFF";
 
-    struct PendingCensor {
-        std::string clip_id;
-        CensorSpan span;
-        std::string location;
-    };
-    struct PendingRef {
-        std::string location;
-        std::string kind;
-        std::string clip_id;
-    };
+    struct pending_censor { std::string clip_id; censor_span span; std::string location; };
+    struct pending_ref    { std::string location; std::string kind; std::string clip_id; };
 
     std::unordered_map<std::string, std::size_t> clip_index;
-    std::vector<PendingCensor> pending_censors;
-    std::vector<PendingRef> pending_refs;
-    std::istringstream stream(*content);
-    int line_number = 0;
+    std::vector<pending_censor> pending_censors;
+    std::vector<pending_ref> pending_refs;
 
-    auto register_clip = [&](Clip clip, std::string_view location) -> Status {
-        if (clip.id.empty()) return fail(std::format("{}: empty clip id", location));
-        if (clip.id == "." || clip.id == ".." ||
-            clip.id.find_first_of("<>:\"/\\|?*") != std::string::npos ||
-            std::ranges::any_of(clip.id, [](unsigned char ch) { return ch < 32; })) {
-            return fail(std::format("{}: invalid clip id '{}' (unsafe filename characters)", location, clip.id));
+    auto register_clip = [&](clip c, std::string_view location) -> status {
+        if (c.id.empty()) return fail("{}: empty clip id", location);
+        if (c.id == "." || c.id == ".." ||
+            c.id.find_first_of("<>:\"/\\|?*") != std::string::npos ||
+            std::ranges::any_of(c.id, [](unsigned char ch) { return ch < 32; })) {
+            return fail("{}: invalid clip id '{}' (unsafe filename characters)", location, c.id);
         }
-        if (clip_index.contains(clip.id)) {
-            return fail(std::format("{}: duplicate clip id '{}'", location, clip.id));
+        if (clip_index.contains(c.id)) {
+            return fail("{}: duplicate clip id '{}'", location, c.id);
         }
-        clip_index[clip.id] = document.clips.size();
-        document.clips.push_back(std::move(clip));
+        clip_index[c.id] = doc.clips.size();
+        doc.clips.push_back(std::move(c));
         return {};
     };
+
+    std::istringstream stream{std::string(content)};
+    int line_number = 0;
 
     for (std::string raw_line; std::getline(stream, raw_line);) {
         ++line_number;
         std::string line = trim(raw_line);
         if (line.empty() || line[0] == '#') continue;
 
-        std::string location = std::format("{}:{}", to_utf8(path.filename()), line_number);
-        auto separator = line.find_first_of(" \t");
-        if (separator == std::string::npos) {
-            return fail(std::format("{}: malformed line '{}'", location, line));
-        }
+        std::string location = std::format("{}:{}", source_name, line_number);
+        auto sep = line.find_first_of(" \t");
+        if (sep == std::string::npos) return fail("{}: malformed line '{}'", location, line);
 
-        std::string keyword = to_lower(line.substr(0, separator));
-        std::string remainder = trim(std::string_view(line).substr(separator + 1));
+        std::string keyword = to_lower(line.substr(0, sep));
+        std::string remainder = trim(std::string_view(line).substr(sep + 1));
         auto fields = split(remainder, '|');
 
         if (keyword == "target") {
-            if (fields.size() >= 1 && !fields[0].empty()) {
+            if (!fields.empty() && !fields[0].empty()) {
                 if (fields[0] != "16:9" && fields[0] != "9:16") {
-                    return fail(std::format("{}: invalid target aspect '{}' (expected 16:9 or 9:16)", location, fields[0]));
+                    return fail("{}: invalid target aspect '{}' (expected 16:9 or 9:16)", location, fields[0]);
                 }
-                document.aspect = fields[0];
+                doc.aspect = fields[0];
             }
             if (fields.size() >= 2 && !fields[1].empty()) {
-                std::string vl = to_lower(fields[1]);
-                if (vl != "journal" && vl != "blur" && vl != "full") {
-                    return fail(std::format("{}: invalid vertical layout '{}' (expected journal, blur, or full)", location, fields[1]));
+                if (auto st = parse_layout(fields[1], location, false, doc.vertical_layout); !st) {
+                    return fail(std::move(st.error()));
                 }
-                document.vertical_layout = std::move(vl);
             }
         } else if (keyword == "speaker" && fields.size() >= 2) {
-            document.speakers[to_upper(fields[0])] = fields[1];
+            auto color = parse_hex_color(fields[1], location + " speaker color");
+            if (!color) return fail(std::move(color.error()));
+            doc.speakers[to_upper(fields[0])] = std::move(*color);
         } else if (keyword == "audio") {
-            auto options = parse_key_values(remainder);
-            if (options.contains("duck")) {
-                auto parsed = parse_number<double>(options["duck"], location + " audio duck");
-                if (!parsed) return fail(std::move(parsed.error()));
-                document.audio.duck_db = *parsed;
-            }
-            if (options.contains("threshold")) {
-                auto parsed = parse_number<double>(options["threshold"], location + " audio threshold");
-                if (!parsed) return fail(std::move(parsed.error()));
-                document.audio.threshold_db = *parsed;
-            }
+            auto options = parse_key_values_strict(remainder, location, {"duck", "threshold"});
+            if (!options) return fail(std::move(options.error()));
+            if (auto st = opt_num(*options, "duck", location, doc.audio.duck_db); !st) return fail(std::move(st.error()));
+            if (auto st = opt_num(*options, "threshold", location, doc.audio.threshold_db); !st) return fail(std::move(st.error()));
         } else if (keyword == "card" && fields.size() >= 4) {
             auto duration = parse_number<double>(fields[1], location + " card duration");
             if (!duration) return fail(std::move(duration.error()));
+            if (*duration <= 0.0) return fail("{}: card duration must be greater than 0", location);
 
-            Clip clip;
-            clip.kind = ClipKind::Card;
-            clip.id = fields[0];
-            clip.duration = *duration;
-            clip.background_color = fields[2].empty() ? defaults.card_bg : fields[2];
-            clip.title = fields[3];
+            auto bg = parse_hex_color(fields[2].empty() ? std::string_view(defaults.card_bg) : std::string_view(fields[2]),
+                                      location + " card color");
+            if (!bg) return fail(std::move(bg.error()));
+
+            clip c;
+            c.kind = clip_kind::card;
+            c.id = fields[0];
+            c.duration = *duration;
+            c.background_color = std::move(*bg);
+            c.title = fields[3];
 
             std::string option_text;
-            if (fields.size() >= 5) {
-                if (fields.size() == 5 && is_key_values(fields[4])) {
-                    option_text = fields[4];
-                } else {
-                    clip.subtitle = fields[4];
-                    if (fields.size() >= 6) option_text = fields[5];
-                }
-            }
+            const std::initializer_list<std::string_view> card_keys = {"fade_in", "fade_out"};
+            split_secondary_and_options(fields, 4, card_keys, c.subtitle, option_text);
 
-            if (auto status = apply_fade_options(parse_key_values(option_text), location, clip.fade_in, clip.fade_out);
-                !status) {
-                return fail(std::move(status.error()));
-            }
-            if (auto status = register_clip(std::move(clip), location); !status) {
-                return fail(std::move(status.error()));
-            }
+            auto options = parse_key_values_strict(option_text, location, card_keys);
+            if (!options) return fail(std::move(options.error()));
+            if (auto st = apply_fade_options(*options, location, c.fade_in, c.fade_out); !st) return fail(std::move(st.error()));
+            if (auto st = register_clip(std::move(c), location); !st) return fail(std::move(st.error()));
         } else if (keyword == "photo" && fields.size() >= 3) {
             auto duration = parse_number<double>(fields[2], location + " photo duration");
             if (!duration) return fail(std::move(duration.error()));
+            if (*duration <= 0.0) return fail("{}: photo duration must be greater than 0", location);
 
-            Clip clip;
-            clip.kind = ClipKind::Photo;
-            clip.id = fields[0];
-            clip.source = fields[1];
-            clip.duration = *duration;
+            clip c;
+            c.kind = clip_kind::photo;
+            c.id = fields[0];
+            c.source = fields[1];
+            c.duration = *duration;
+
             if (fields.size() >= 4) {
-                auto options = parse_key_values(fields[3]);
-                if (options.contains("layout")) {
-                    std::string lv = to_lower(options["layout"]);
-                    if (lv != "inherit" && lv != "journal" && lv != "blur" && lv != "full") {
-                        return fail(std::format("{}: invalid photo layout '{}' (expected inherit, journal, blur, or full)", location, options["layout"]));
-                    }
-                    clip.layout = std::move(lv);
+                auto options = parse_key_values_strict(fields[3], location, {"layout", "filter", "fade_in", "fade_out"});
+                if (!options) return fail(std::move(options.error()));
+                if (auto it = options->find("layout"); it != options->end()) {
+                    if (auto st = parse_layout(it->second, location, true, c.layout); !st) return fail(std::move(st.error()));
                 }
-                if (options.contains("filter")) clip.filter = options["filter"];
-                if (auto status = apply_fade_options(options, location, clip.fade_in, clip.fade_out); !status) {
-                    return fail(std::move(status.error()));
-                }
+                if (auto it = options->find("filter"); it != options->end()) c.filter = it->second;
+                if (auto st = apply_fade_options(*options, location, c.fade_in, c.fade_out); !st) return fail(std::move(st.error()));
             }
-
-            if (auto status = register_clip(std::move(clip), location); !status) {
-                return fail(std::move(status.error()));
-            }
+            if (auto st = register_clip(std::move(c), location); !st) return fail(std::move(st.error()));
         } else if (keyword == "clip" && fields.size() >= 4) {
             auto start = parse_number<double>(fields[2], location + " clip start");
             auto end = parse_number<double>(fields[3], location + " clip end");
             if (!start) return fail(std::move(start.error()));
             if (!end) return fail(std::move(end.error()));
-            if (*end <= *start) {
-                return fail(std::format("{}: clip end must be greater than start", location));
-            }
+            if (*start < 0.0) return fail("{}: clip start cannot be negative", location);
+            if (*end <= *start) return fail("{}: clip end must be greater than start", location);
 
-            Clip clip;
-            clip.id = fields[0];
-            clip.source = fields[1];
-            clip.start = *start;
-            clip.end = *end;
-            clip.gimbal = default_gimbal_settings(defaults);
+            clip c;
+            c.id = fields[0];
+            c.source = fields[1];
+            c.start = *start;
+            c.end = *end;
+            c.gimbal = default_gimbal_settings(defaults);
 
             if (fields.size() >= 5) {
-                auto options = parse_key_values(fields[4]);
-                if (options.contains("speed")) {
-                    auto parsed = parse_number<double>(options["speed"], location + " speed");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    if (*parsed <= 0.0) {
-                        return fail(std::format("{}: clip speed must be greater than 0", location));
-                    }
-                    clip.speed = *parsed;
-                }
-                if (options.contains("stabilize")) {
-                    std::string sv = to_lower(options["stabilize"]);
-                    if (sv != "gimbal" && sv != "raw") {
-                        return fail(std::format("{}: invalid stabilize '{}' (expected gimbal or raw)", location, options["stabilize"]));
-                    }
-                    clip.stabilization = std::move(sv);
-                }
-                if (options.contains("layout")) {
-                    std::string lv = to_lower(options["layout"]);
-                    if (lv != "inherit" && lv != "journal" && lv != "blur" && lv != "full") {
-                        return fail(std::format("{}: invalid layout '{}' (expected inherit, journal, blur, or full)", location, options["layout"]));
-                    }
-                    clip.layout = std::move(lv);
-                }
-                if (options.contains("filter")) clip.filter = options["filter"];
-                if (auto status = apply_fade_options(options, location, clip.fade_in, clip.fade_out); !status) {
-                    return fail(std::move(status.error()));
-                }
-                if (options.contains("gain")) {
-                    auto parsed = parse_number<double>(options["gain"], location + " gain");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.gain_db = *parsed;
-                }
-                if (options.contains("mute_audio")) {
-                    auto parsed = parse_bool_option(options["mute_audio"], location + " mute_audio");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.mute_audio = *parsed;
-                }
-                if (options.contains("mute_music")) {
-                    auto parsed = parse_bool_option(options["mute_music"], location + " mute_music");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.mute_music = *parsed;
-                }
-                if (options.contains("polish")) {
-                    auto parsed = parse_bool_option(options["polish"], location + " polish");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.polish_audio = *parsed;
-                }
-                if (options.contains("clock")) {
-                    if (auto parsed = parse_bool_option(options["clock"], location + " clock")) {
-                        clip.show_clock = *parsed;
-                    } else {
-                        clip.show_clock = true;
-                        clip.clock_text = options["clock"];
-                    }
-                }
-                if (options.contains("radius")) {
-                    auto parsed = parse_number<int>(options["radius"], location + " radius");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.gimbal.radius = *parsed;
-                    clip.custom_gimbal = true;
-                }
-                if (options.contains("shift")) {
-                    auto parsed = parse_number<double>(options["shift"], location + " shift");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.gimbal.max_shift = *parsed;
-                    clip.custom_gimbal = true;
-                }
-                if (options.contains("angle")) {
-                    auto parsed = parse_number<double>(options["angle"], location + " angle");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.gimbal.max_angle = *parsed;
-                    clip.custom_gimbal = true;
-                }
-                if (options.contains("strength")) {
-                    auto parsed = parse_number<double>(options["strength"], location + " strength");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.gimbal.strength = *parsed;
-                    clip.custom_gimbal = true;
-                }
-                if (options.contains("zoom")) {
-                    auto parsed = parse_number<double>(options["zoom"], location + " zoom");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    clip.gimbal.zoom = *parsed;
-                    clip.custom_gimbal = true;
-                }
-            }
+                auto options = parse_key_values_strict(fields[4], location, {
+                    "speed", "stabilize", "layout", "filter", "fade_in", "fade_out",
+                    "gain", "mute_audio", "mute_music", "polish", "clock",
+                    "radius", "shift", "angle", "strength", "zoom"
+                });
+                if (!options) return fail(std::move(options.error()));
 
-            if (auto status = register_clip(std::move(clip), location); !status) {
-                return fail(std::move(status.error()));
+                if (auto st = opt_num(*options, "speed", location, c.speed); !st) return fail(std::move(st.error()));
+                if (c.speed <= 0.0) return fail("{}: clip speed must be greater than 0", location);
+
+                if (auto it = options->find("stabilize"); it != options->end()) {
+                    std::string sv = to_lower(it->second);
+                    if (sv != "gimbal" && sv != "raw") {
+                        return fail("{}: invalid stabilize '{}' (expected gimbal or raw)", location, it->second);
+                    }
+                    c.stabilization = std::move(sv);
+                }
+                if (auto it = options->find("layout"); it != options->end()) {
+                    if (auto st = parse_layout(it->second, location, true, c.layout); !st) return fail(std::move(st.error()));
+                }
+                if (auto it = options->find("filter"); it != options->end()) c.filter = it->second;
+                if (auto st = apply_fade_options(*options, location, c.fade_in, c.fade_out); !st) return fail(std::move(st.error()));
+
+                double gain = 0.0;
+                bool has_gain = false;
+                if (auto st = opt_num(*options, "gain", location, gain, &has_gain); !st) return fail(std::move(st.error()));
+                if (has_gain) c.gain_db = gain;
+
+                if (auto st = opt_bool(*options, "mute_audio", location, c.mute_audio); !st) return fail(std::move(st.error()));
+                if (auto st = opt_bool(*options, "mute_music", location, c.mute_music); !st) return fail(std::move(st.error()));
+                if (auto st = opt_bool(*options, "polish", location, c.polish_audio); !st) return fail(std::move(st.error()));
+
+                if (auto it = options->find("clock"); it != options->end()) {
+                    if (auto parsed = parse_bool(it->second, location + " clock")) {
+                        c.show_clock = *parsed;
+                    } else {
+                        c.show_clock = true;
+                        c.clock_text = it->second;
+                    }
+                }
+
+                if (auto st = opt_num(*options, "radius",   location, c.gimbal.radius,    &c.custom_gimbal); !st) return fail(std::move(st.error()));
+                if (auto st = opt_num(*options, "shift",    location, c.gimbal.max_shift, &c.custom_gimbal); !st) return fail(std::move(st.error()));
+                if (auto st = opt_num(*options, "angle",    location, c.gimbal.max_angle, &c.custom_gimbal); !st) return fail(std::move(st.error()));
+                if (auto st = opt_num(*options, "strength", location, c.gimbal.strength,  &c.custom_gimbal); !st) return fail(std::move(st.error()));
+                if (auto st = opt_num(*options, "zoom",     location, c.gimbal.zoom,      &c.custom_gimbal); !st) return fail(std::move(st.error()));
             }
+            if (auto st = register_clip(std::move(c), location); !st) return fail(std::move(st.error()));
         } else if (keyword == "censor" && fields.size() >= 3) {
             auto start = parse_number<double>(fields[1], location + " censor start");
             auto duration = parse_number<double>(fields[2], location + " censor duration");
             if (!start) return fail(std::move(start.error()));
             if (!duration) return fail(std::move(duration.error()));
+            if (*start < 0.0 || *duration <= 0.0) return fail("{}: invalid censor span", location);
             pending_censors.push_back({fields[0], {*start, *duration}, location});
         } else if (keyword == "subtitle" && fields.size() >= 5) {
             auto start = parse_number<double>(fields[1], location + " subtitle start");
             auto end = parse_number<double>(fields[2], location + " subtitle end");
             if (!start) return fail(std::move(start.error()));
             if (!end) return fail(std::move(end.error()));
+            if (*start < 0.0 || (*end > 0.0 && *end <= *start)) return fail("{}: invalid subtitle time range", location);
 
-            SubtitleEntry entry;
+            subtitle_entry entry;
             entry.clip_id = fields[0];
             entry.start = *start;
             entry.end = *end;
             entry.speaker = to_upper(fields[3]);
             entry.primary_text = fields[4];
-
             pending_refs.push_back({location, "subtitle", entry.clip_id});
 
             std::string option_text;
-            if (fields.size() >= 6) {
-                if (fields.size() == 6 && is_key_values(fields[5])) {
-                    option_text = fields[5];
-                } else {
-                    entry.secondary_text = fields[5];
-                    if (fields.size() >= 7) option_text = fields[6];
-                }
-            }
+            const std::initializer_list<std::string_view> sub_keys = {"size", "y", "slot", "color", "bold", "italic"};
+            split_secondary_and_options(fields, 5, sub_keys, entry.secondary_text, option_text);
 
-            auto options = parse_key_values(option_text);
-            if (options.contains("size")) {
-                auto parsed = parse_number<int>(options["size"], location + " subtitle size");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.font_size = *parsed;
+            auto options = parse_key_values_strict(option_text, location, sub_keys);
+            if (!options) return fail(std::move(options.error()));
+            if (auto st = opt_num(*options, "size", location, entry.font_size); !st) return fail(std::move(st.error()));
+            if (auto st = opt_num(*options, "y", location, entry.y_percent); !st) return fail(std::move(st.error()));
+            if (auto st = opt_num(*options, "slot", location, entry.slot); !st) return fail(std::move(st.error()));
+            if (auto it = options->find("color"); it != options->end()) {
+                auto color = parse_hex_color(it->second, location + " subtitle color");
+                if (!color) return fail(std::move(color.error()));
+                entry.color = std::move(*color);
             }
-            if (options.contains("y")) {
-                auto parsed = parse_number<double>(options["y"], location + " subtitle y");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.y_percent = *parsed;
-            }
-            if (options.contains("slot")) {
-                auto parsed = parse_number<int>(options["slot"], location + " subtitle slot");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.slot = *parsed;
-            }
-            if (options.contains("color")) entry.color = options["color"];
-            if (options.contains("bold")) {
-                auto parsed = parse_bool_option(options["bold"], location + " subtitle bold");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.bold = *parsed;
-            }
-            if (options.contains("italic")) {
-                auto parsed = parse_bool_option(options["italic"], location + " subtitle italic");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.italic = *parsed;
-            }
-            document.subtitles.push_back(std::move(entry));
+            if (auto st = opt_bool(*options, "bold", location, entry.bold); !st) return fail(std::move(st.error()));
+            if (auto st = opt_bool(*options, "italic", location, entry.italic); !st) return fail(std::move(st.error()));
+            doc.subtitles.push_back(std::move(entry));
         } else if (keyword == "note" && fields.size() >= 6) {
             auto start = parse_number<double>(fields[1], location + " note start");
             auto end = parse_number<double>(fields[2], location + " note end");
-            auto x_percent = parse_number<double>(fields[3], location + " note x");
-            auto y_percent = parse_number<double>(fields[4], location + " note y");
+            auto x_pct = parse_number<double>(fields[3], location + " note x");
+            auto y_pct = parse_number<double>(fields[4], location + " note y");
             if (!start) return fail(std::move(start.error()));
             if (!end) return fail(std::move(end.error()));
-            if (!x_percent) return fail(std::move(x_percent.error()));
-            if (!y_percent) return fail(std::move(y_percent.error()));
+            if (!x_pct) return fail(std::move(x_pct.error()));
+            if (!y_pct) return fail(std::move(y_pct.error()));
+            if (*start < 0.0 || (*end > 0.0 && *end <= *start)) return fail("{}: invalid note time range", location);
 
-            NoteEntry entry;
+            note_entry entry;
             entry.clip_id = fields[0];
             entry.start = *start;
             entry.end = *end;
-            entry.x_percent = *x_percent;
-            entry.y_percent = *y_percent;
+            entry.x_percent = *x_pct;
+            entry.y_percent = *y_pct;
             entry.primary_text = fields[5];
             entry.color = defaults.note_color;
             entry.font_size = defaults.note_size;
-
             pending_refs.push_back({location, "note", entry.clip_id});
 
             std::string option_text;
-            if (fields.size() >= 7) {
-                if (fields.size() == 7 && is_key_values(fields[6])) {
-                    option_text = fields[6];
-                } else {
-                    entry.secondary_text = fields[6];
-                    if (fields.size() >= 8) option_text = fields[7];
-                }
-            }
+            const std::initializer_list<std::string_view> note_keys = {"size", "rotation", "color", "box", "bold", "italic"};
+            split_secondary_and_options(fields, 6, note_keys, entry.secondary_text, option_text);
 
-            auto options = parse_key_values(option_text);
-            if (options.contains("size")) {
-                auto parsed = parse_number<int>(options["size"], location + " note size");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.font_size = *parsed;
+            auto options = parse_key_values_strict(option_text, location, note_keys);
+            if (!options) return fail(std::move(options.error()));
+            if (auto st = opt_num(*options, "size", location, entry.font_size); !st) return fail(std::move(st.error()));
+            if (auto st = opt_num(*options, "rotation", location, entry.rotation); !st) return fail(std::move(st.error()));
+            if (auto it = options->find("color"); it != options->end()) {
+                auto color = parse_hex_color(it->second, location + " note color");
+                if (!color) return fail(std::move(color.error()));
+                entry.color = std::move(*color);
             }
-            if (options.contains("rotation")) {
-                auto parsed = parse_number<double>(options["rotation"], location + " note rotation");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.rotation = *parsed;
-            }
-            if (options.contains("color")) entry.color = options["color"];
-            if (options.contains("box")) {
-                auto parsed = parse_bool_option(options["box"], location + " note box");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.boxed = *parsed;
-            }
-            if (options.contains("bold")) {
-                auto parsed = parse_bool_option(options["bold"], location + " note bold");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.bold = *parsed;
-            }
-            if (options.contains("italic")) {
-                auto parsed = parse_bool_option(options["italic"], location + " note italic");
-                if (!parsed) return fail(std::move(parsed.error()));
-                entry.italic = *parsed;
-            }
-            document.notes.push_back(std::move(entry));
+            if (auto st = opt_bool(*options, "box", location, entry.boxed); !st) return fail(std::move(st.error()));
+            if (auto st = opt_bool(*options, "bold", location, entry.bold); !st) return fail(std::move(st.error()));
+            if (auto st = opt_bool(*options, "italic", location, entry.italic); !st) return fail(std::move(st.error()));
+            doc.notes.push_back(std::move(entry));
         } else if (keyword == "music" && fields.size() >= 5) {
-            auto source_start = parse_number<double>(fields[3], location + " music start");
+            auto src_start = parse_number<double>(fields[3], location + " music start");
             auto volume_db = parse_number<double>(fields[4], location + " music volume");
-            if (!source_start) return fail(std::move(source_start.error()));
+            if (!src_start) return fail(std::move(src_start.error()));
             if (!volume_db) return fail(std::move(volume_db.error()));
+            if (*src_start < 0.0) return fail("{}: music start cannot be negative", location);
 
             double fade_in = 0.6;
             double fade_out = 1.2;
             if (fields.size() >= 6) {
                 auto parsed = parse_number<double>(fields[5], location + " music fade_in");
                 if (!parsed) return fail(std::move(parsed.error()));
-                fade_in = *parsed;
+                fade_in = std::max(0.0, *parsed);
             }
             if (fields.size() >= 7) {
                 auto parsed = parse_number<double>(fields[6], location + " music fade_out");
                 if (!parsed) return fail(std::move(parsed.error()));
-                fade_out = *parsed;
+                fade_out = std::max(0.0, *parsed);
             }
-
-            document.music.push_back(MusicEntry{
-                fields[0], fields[1], fields[2], *source_start, *volume_db, fade_in, fade_out
-            });
+            doc.music.push_back(music_entry{fields[0], fields[1], fields[2], *src_start, *volume_db, fade_in, fade_out});
         } else if (keyword == "sfx" && fields.size() >= 3) {
             auto start = parse_number<double>(fields[1], location + " sfx start");
             if (!start) return fail(std::move(start.error()));
+            if (*start < 0.0) return fail("{}: sfx start cannot be negative", location);
 
-            SfxEntry entry;
+            sfx_entry entry;
             entry.clip_id = fields[0];
             entry.start = *start;
             entry.path = fields[2];
-
             pending_refs.push_back({location, "sfx", entry.clip_id});
 
             if (fields.size() >= 4) {
-                auto status = apply_audio_entry_options(
-                    parse_key_values(fields[3]), location, "sfx",
-                    entry.source_start, entry.duration, entry.gain_db, entry.fade_in, entry.fade_out);
-                if (!status) return fail(std::move(status.error()));
+                auto options = parse_key_values_strict(fields[3], location, {"source_start", "duration", "gain", "fade_in", "fade_out"});
+                if (!options) return fail(std::move(options.error()));
+                if (auto st = apply_audio_entry_options(*options, location, entry.source_start, entry.duration,
+                                                        entry.gain_db, entry.fade_in, entry.fade_out); !st) {
+                    return fail(std::move(st.error()));
+                }
             }
-            document.sfx.push_back(std::move(entry));
+            doc.sfx.push_back(std::move(entry));
         } else if (keyword == "voiceover" && fields.size() >= 3) {
             auto start = parse_number<double>(fields[1], location + " voiceover start");
             if (!start) return fail(std::move(start.error()));
+            if (*start < 0.0) return fail("{}: voiceover start cannot be negative", location);
 
-            VoiceoverEntry entry;
+            voiceover_entry entry;
             entry.clip_id = fields[0];
             entry.start = *start;
             entry.path = fields[2];
-
             pending_refs.push_back({location, "voiceover", entry.clip_id});
 
             if (fields.size() >= 4) {
-                auto options = parse_key_values(fields[3]);
-                auto status = apply_audio_entry_options(
-                    options, location, "voiceover",
-                    entry.source_start, entry.duration, entry.gain_db, entry.fade_in, entry.fade_out);
-                if (!status) return fail(std::move(status.error()));
-                if (options.contains("polish")) {
-                    auto parsed = parse_bool_option(options["polish"], location + " voiceover polish");
-                    if (!parsed) return fail(std::move(parsed.error()));
-                    entry.polish = *parsed;
+                auto options = parse_key_values_strict(fields[3], location, {"source_start", "duration", "gain", "fade_in", "fade_out", "polish"});
+                if (!options) return fail(std::move(options.error()));
+                if (auto st = apply_audio_entry_options(*options, location, entry.source_start, entry.duration,
+                                                        entry.gain_db, entry.fade_in, entry.fade_out); !st) {
+                    return fail(std::move(st.error()));
                 }
+                if (auto st = opt_bool(*options, "polish", location, entry.polish); !st) return fail(std::move(st.error()));
             }
-            document.voiceovers.push_back(std::move(entry));
+            doc.voiceovers.push_back(std::move(entry));
         } else {
-            return fail(std::format("{}: unrecognized or incomplete line '{}'", location, line));
+            return fail("{}: unrecognized or incomplete line '{}'", location, line);
         }
     }
 
     for (const auto& censor : pending_censors) {
         auto found = clip_index.find(censor.clip_id);
         if (found == clip_index.end()) {
-            std::cerr << std::format("[Warning] {}: censor references unknown clip '{}'\n", censor.location, censor.clip_id);
+            emit(diag_level::warn, "{}: censor references unknown clip '{}'", censor.location, censor.clip_id);
         } else {
-            document.clips[found->second].censors.push_back(censor.span);
+            doc.clips[found->second].censors.push_back(censor.span);
         }
     }
     for (const auto& ref : pending_refs) {
         if (!clip_index.contains(ref.clip_id)) {
-            std::cerr << std::format("[Warning] {}: {} references unknown clip '{}'\n", ref.location, ref.kind, ref.clip_id);
+            emit(diag_level::warn, "{}: {} references unknown clip '{}'", ref.location, ref.kind, ref.clip_id);
         }
     }
 
-    return document;
+    return doc;
+}
+
+export result<script_document> load_script(const std::filesystem::path& file_path,
+                                           const key_value_map& default_speakers,
+                                           const engine_defaults& defaults = {}) {
+    auto content = read_text(file_path);
+    if (!content) return fail(std::move(content.error()));
+    return parse_script(*content, filesystem::utf8(file_path.filename()), default_speakers, defaults);
 }

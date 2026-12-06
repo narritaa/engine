@@ -3,19 +3,15 @@
 Script-driven video edit engine.
 
 System requirements:
-- OS: Windows 10/11
-- Compiler: GCC 15+
-- Runtime: `ffmpeg` & `ffprobe` in `PATH`
+- Compiler: GCC 15+ (C++23 modules)
+- Runtime: `ffmpeg` & `ffprobe` in `PATH` (auto-prompted or installed via `engine setup` / `--install`)
 
-Install (if missing):
-- FFmpeg: `winget install Gyan.FFmpeg`
-- GCC: `winget install BrechtSanders.WinLibs.POSIX.UCRT`
-
-*(Reopen terminal after installing.)*
+Install GCC (Windows, if missing):
+- `winget install BrechtSanders.WinLibs.POSIX.UCRT`
 
 ## Build
 
-`build.bat` defaults to `D:\GCC\bin\g++.exe` (override with the `Compiler` env var). Output: `build\bin\engine.exe`.
+`build.bat` auto-detects `g++` from `PATH` (override with the `Compiler` env var; falls back to `D:\GCC\bin\g++.exe`). Output: `build\bin\engine.exe`.
 
 ```bat
 build.bat
@@ -25,14 +21,16 @@ build.bat clean && build.bat
 ## CLI
 
 ```text
+engine setup
 engine scan [--force-init]
-engine live <video> <start> <end> [--resolution 360p]
+engine live <video> <start> <end> [--resolution 360p] [--backend auto|d3d11|gl]
 engine render [script.txt] [--resolution 360p|1080p|WxH] [--stabilize|--no-stabilize] [--codec auto|x264|qsv] [--crf N] [--workers N]
 engine mix-audio <mix.txt> <output.wav>
 ```
 
-- `scan`: Scan `media_folder`, generate `media_index.txt`, and create a starter script if missing.
-- `live`: Open real-time gimbal stabilization preview for `<start>`..`<end>` (seconds).
+- `setup`: Check and install missing runtime dependencies (`ffmpeg` / `ffprobe`). Any command also accepts `--install`.
+- `scan`: Scan `media_dir`, generate `media_index.txt`, and create a starter script if missing.
+- `live`: Open real-time gimbal stabilization preview for `<start>`..`<end>` (seconds). Uses Direct3D 11 by default on Windows (`auto`) with OpenGL fallback.
 - `render`: Render script to `out/` (defaults to `default_script` in `project.cfg` and resolution in `defaults.cfg`).
 - `mix-audio`: Mix audio tracks from `mix.txt` into a 48kHz stereo WAV.
 
@@ -66,5 +64,5 @@ music track.mp3 | from_id | to_id | source_start | volume_db | [fade_in] | [fade
 
 ## Config
 
-- `project.cfg`: Per-project configuration (`default_script`, `music_folder`, `media_folder`, `speaker`, `clock`).
+- `project.cfg`: Per-project configuration (`default_script`, `music_dir`, `media_dir`, `speaker`, `clock`).
 - `defaults.cfg` (optional, placed in `edit/` or next to `engine.exe`): Override built-in engine defaults (`fps`, encode profiles, gimbal, audio DSP, layout/ASS, `live`).

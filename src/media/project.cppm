@@ -4,7 +4,7 @@ import std;
 import core.text;
 import core.system;
 
-export struct EngineDefaults {
+export struct engine_defaults {
     // 1. Video / FPS / Filters
     int fps = 30;
     std::string scale_flags_low = "fast_bilinear";
@@ -82,7 +82,7 @@ export struct EngineDefaults {
     std::string blur_border = "#2E3238";
     int blur_frame_w = 760;
     std::string blur_bg_filter = "boxblur=4:2,eq=brightness=-0.22:saturation=0.45:contrast=0.88";
-    std::string font_name = "Segoe UI";
+    std::string font_name = std::string(default_font());
     int sub_size_landscape = 44;
     int sub_size_portrait = 40;
     double sub_y_landscape = 91.0;
@@ -97,6 +97,7 @@ export struct EngineDefaults {
     std::string card_bg = "#181B19";
 
     // 6. Live preview
+    std::string live_backend = "auto";
     int live_resolution = 360;
     int live_max_ram_mb = 1536;
     int live_window_width_landscape = 960;
@@ -108,33 +109,33 @@ export struct EngineDefaults {
     double live_nudge_angle_step = 0.006;
 };
 
-export struct ProjectConfig {
+export struct project_config {
     std::string default_script = "project.txt";
     std::filesystem::path music_directory;
     std::vector<std::filesystem::path> media_directories;
-    KeyValueMap speakers = {{"GROUP", "#FFFFFF"}};
+    key_value_map speakers = {{"GROUP", "#FFFFFF"}};
     std::unordered_map<std::string, int> start_clocks;
 };
 
-export struct Workspace {
+export struct workspace {
     std::filesystem::path edit_directory;
     std::filesystem::path root_directory;
     std::filesystem::path work_directory;
     std::filesystem::path trf_raw_directory;
     std::filesystem::path trf_gimbal_directory;
     std::filesystem::path output_directory;
-    ProjectConfig config;
-    EngineDefaults defaults;
+    project_config config;
+    engine_defaults defaults;
     std::vector<std::filesystem::path> search_directories;
 
-    static Result<Workspace> open();
-    Result<std::filesystem::path> resolve_media(std::string_view name) const;
-    Result<std::filesystem::path> resolve_audio(std::string_view name) const;
+    static result<workspace> open();
+    result<std::filesystem::path> resolve_media(std::string_view name) const;
+    result<std::filesystem::path> resolve_audio(std::string_view name) const;
     std::string media_key(const std::filesystem::path& source) const;
     std::optional<std::filesystem::path> find_music(std::string_view name) const;
 };
 
-export struct MediaInfo {
+export struct media_info {
     int width = 0;
     int height = 0;
     double duration = 0.0;
@@ -143,7 +144,7 @@ export struct MediaInfo {
     std::optional<int> start_clock_seconds;
 };
 
-export struct RenderConfig {
+export struct render_config {
     int width = 640;
     int height = 360;
     int short_side = 360;
@@ -166,19 +167,20 @@ export struct RenderConfig {
     std::string tag;
 };
 
-constexpr int SecondsPerDay = 86400;
+constexpr int seconds_per_day = 86400;
 
-int local_utc_offset_seconds() {
-    static const int cached_offset = [] {
-        std::time_t now = std::time(nullptr);
-        std::tm* utc_pointer = std::gmtime(&now);
-        if (!utc_pointer) return 0;
-        std::tm utc_time = *utc_pointer;
-        utc_time.tm_isdst = -1;
-        std::time_t utc_as_local = std::mktime(&utc_time);
-        return int(std::llround(std::difftime(now, utc_as_local)));
-    }();
-    return cached_offset;
+std::mutex probe_cache_mutex;
+std::unordered_map<std::string, media_info> probe_cache;
+
+export std::vector<std::string> ffmpeg_base(int threads = 0) {
+    std::vector<std::string> command = {
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning"
+    };
+    if (threads > 0) {
+        command.push_back("-threads");
+        command.push_back(std::to_string(threads));
+    }
+    return command;
 }
 
 std::optional<int> parse_clock_seconds(std::string_view text) {
@@ -217,15 +219,9 @@ std::optional<int> utc_date_to_local_seconds(std::string_view date_part, int clo
     if (!ymd.ok()) return std::nullopt;
 
     std::chrono::sys_days sd{ymd};
-    long long secs = std::chrono::duration_cast<std::chrono::seconds>(sd.time_since_epoch()).count() +
-                     static_cast<long long>(clock_seconds);
-    std::time_t utc_ts = static_cast<std::time_t>(secs);
-
-    static std::mutex tz_mutex;
-    std::lock_guard lock(tz_mutex);
-    if (std::tm* local_tm = std::localtime(&utc_ts)) {
-        return local_tm->tm_hour * 3600 + local_tm->tm_min * 60 + local_tm->tm_sec;
-    }
+    std::int64_t epoch = std::chrono::duration_cast<std::chrono::seconds>(sd.time_since_epoch()).count() +
+                         static_cast<std::int64_t>(clock_seconds);
+    if (auto localized = wall_clock::local(epoch)) return static_cast<int>(localized->count());
     return std::nullopt;
 }
 
@@ -234,27 +230,28 @@ std::optional<int> parse_iso_clock_seconds(std::string_view text) {
     if (trimmed.size() < 19) return std::nullopt;
     if (trimmed[10] != 'T' && trimmed[10] != 't' && trimmed[10] != ' ') return std::nullopt;
 
-    auto clock = parse_clock_seconds(std::string_view(trimmed).substr(11, 8));
-    if (!clock) return std::nullopt;
+    auto parsed = parse_clock_seconds(std::string_view(trimmed).substr(11, 8));
+    if (!parsed) return std::nullopt;
 
-    int total = *clock;
+    int total = *parsed;
     if (trimmed.back() == 'Z' || trimmed.back() == 'z') {
         if (auto localized = utc_date_to_local_seconds(std::string_view(trimmed).substr(0, 10), total)) {
             return *localized;
         }
-        total = ((total + local_utc_offset_seconds()) % SecondsPerDay + SecondsPerDay) % SecondsPerDay;
+        int offset = static_cast<int>(wall_clock::utc_offset().count());
+        total = ((total + offset) % seconds_per_day + seconds_per_day) % seconds_per_day;
     }
     return total;
 }
 
 std::filesystem::path resolve_config_path(const std::filesystem::path& base, std::string_view value) {
-    auto path = to_path(value);
-    return path.is_absolute() ? path : (base / path);
+    auto p = filesystem::path(value);
+    return p.is_absolute() ? p : (base / p);
 }
 
-Result<ProjectConfig> load_project_config(const std::filesystem::path& config_path,
-                                          const std::filesystem::path& root_directory) {
-    ProjectConfig config;
+result<project_config> load_project_config(const std::filesystem::path& config_path,
+                                           const std::filesystem::path& root_directory) {
+    project_config config;
     std::error_code error;
     if (!std::filesystem::is_regular_file(config_path, error)) return config;
 
@@ -268,24 +265,24 @@ Result<ProjectConfig> load_project_config(const std::filesystem::path& config_pa
         std::string line = trim(raw_line);
         if (line.empty() || line[0] == '#') continue;
 
-        auto equals = line.find('=');
-        if (equals == std::string::npos || equals == 0) {
-            return fail(std::format("project.cfg:{}: expected 'key = value'", line_number));
+        auto eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            return fail("project.cfg:{}: expected 'key = value'", line_number);
         }
 
-        std::string key = to_lower(trim(std::string_view(line).substr(0, equals)));
-        std::string value = trim(std::string_view(line).substr(equals + 1));
+        std::string key = to_lower(trim(std::string_view(line).substr(0, eq)));
+        std::string value = trim(std::string_view(line).substr(eq + 1));
 
         if (key == "default_script") {
             if (!value.empty()) config.default_script = value;
         } else if (key == "music_dir") {
             if (!value.empty()) config.music_directory = resolve_config_path(root_directory, value);
         } else if (key == "media_dir") {
-            if (!value.empty()) config.media_directories.push_back(to_path(value));
+            if (!value.empty()) config.media_directories.push_back(filesystem::path(value));
         } else if (key == "speaker") {
             auto split_pos = value.find_last_of(" \t");
             if (split_pos == std::string::npos) {
-                return fail(std::format("project.cfg:{}: speaker needs '<name> <#RRGGBB>'", line_number));
+                return fail("project.cfg:{}: speaker needs '<name> <#RRGGBB>'", line_number);
             }
             std::string name = to_upper(trim(std::string_view(value).substr(0, split_pos)));
             std::string color = trim(std::string_view(value).substr(split_pos + 1));
@@ -293,258 +290,303 @@ Result<ProjectConfig> load_project_config(const std::filesystem::path& config_pa
         } else if (key == "clock") {
             auto split_pos = value.find_last_of(" \t");
             if (split_pos == std::string::npos) {
-                return fail(std::format("project.cfg:{}: clock needs '<filename> <HH:MM[:SS]>'", line_number));
+                return fail("project.cfg:{}: clock needs '<filename> <HH:MM[:SS]>'", line_number);
             }
             std::string filename = to_lower(trim(std::string_view(value).substr(0, split_pos)));
             auto seconds = parse_clock_seconds(trim(std::string_view(value).substr(split_pos + 1)));
-            if (!seconds) {
-                return fail(std::format("project.cfg:{}: invalid clock time", line_number));
-            }
+            if (!seconds) return fail("project.cfg:{}: invalid clock time", line_number);
             config.start_clocks[filename] = *seconds;
         } else {
-            return fail(std::format("project.cfg:{}: unknown key '{}'", line_number, key));
+            return fail("project.cfg:{}: unknown key '{}'", line_number, key);
         }
     }
     return config;
 }
 
 std::filesystem::path find_edit_directory() {
-    auto exe_dir = executable_directory();
     std::error_code error;
+    auto cwd = std::filesystem::current_path(error);
+    if (!error && std::filesystem::is_regular_file(cwd / "project.cfg", error)) {
+        return cwd;
+    }
+
+    auto exe_dir = process::executable().parent_path();
     for (auto dir = exe_dir; !dir.empty(); dir = dir.parent_path()) {
-        if (std::filesystem::is_regular_file(dir / "project.cfg", error)) {
-            return dir;
-        }
+        if (std::filesystem::is_regular_file(dir / "project.cfg", error)) return dir;
         if (dir == dir.parent_path()) break;
     }
 
     auto parent = exe_dir.parent_path();
-    if (to_lower(to_utf8(exe_dir.filename())) == "bin" &&
-        to_lower(to_utf8(parent.filename())) == "build" &&
+    if (to_lower(filesystem::utf8(exe_dir.filename())) == "bin" &&
+        to_lower(filesystem::utf8(parent.filename())) == "build" &&
         parent.has_parent_path()) {
         return parent.parent_path();
     }
     return exe_dir;
 }
 
-export Result<bool> parse_bool_option(std::string_view value, std::string_view context) {
-    std::string low = to_lower(trim(value));
-    if (low == "1" || low == "true" || low == "yes" || low == "on") return true;
-    if (low == "0" || low == "false" || low == "no" || low == "off") return false;
-    return fail(std::format("Invalid boolean '{}' ({})", value, context));
-}
+result<engine_defaults> parse_engine_defaults(std::string_view content) {
+    struct int_field    { std::string_view key; int engine_defaults::*member; int min_v; int max_v; };
+    struct double_field { std::string_view key; double engine_defaults::*member; double min_v; double max_v; };
+    struct bool_field   { std::string_view key; bool engine_defaults::*member; };
+    struct string_field { std::string_view key; std::string engine_defaults::*member; bool lower; bool non_empty; };
 
-Result<EngineDefaults> load_engine_defaults(const std::filesystem::path& config_path) {
-    EngineDefaults d;
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(config_path, error)) return d;
+    static constexpr int_field int_fields[] = {
+        {"fps",                         &engine_defaults::fps,                         1,    240},
+        {"gimbal_radius",               &engine_defaults::gimbal_radius,               3,    300},
+        {"vidstab_shakiness",           &engine_defaults::vidstab_shakiness,           1,    10},
+        {"vidstab_accuracy",            &engine_defaults::vidstab_accuracy,            1,    15},
+        {"vidstab_stepsize",            &engine_defaults::vidstab_stepsize,            1,    32},
+        {"low_crf",                     &engine_defaults::low_crf,                     0,    51},
+        {"mid_crf",                     &engine_defaults::mid_crf,                     0,    51},
+        {"high_crf",                    &engine_defaults::high_crf,                    0,    51},
+        {"qsv_final_max_mbps",          &engine_defaults::qsv_final_max_mbps,          2,    200},
+        {"qsv_intermediate_max_mbps",   &engine_defaults::qsv_intermediate_max_mbps,   2,    200},
+        {"intermediate_crf_delta",      &engine_defaults::intermediate_crf_delta,      0,    20},
+        {"intermediate_crf_min",        &engine_defaults::intermediate_crf_min,        0,    51},
+        {"workers_x264",                &engine_defaults::workers_x264,                1,    64},
+        {"workers_qsv",                 &engine_defaults::workers_qsv,                 1,    16},
+        {"threads_card",                &engine_defaults::threads_card,                1,    64},
+        {"threads_clip",                &engine_defaults::threads_clip,                1,    64},
+        {"threads_detect",              &engine_defaults::threads_detect,              1,    64},
+        {"threads_final",               &engine_defaults::threads_final,               1,    64},
+        {"journal_frame_h",             &engine_defaults::journal_frame_h,             64,   1080},
+        {"journal_pos_x",               &engine_defaults::journal_pos_x,               0,    1920},
+        {"blur_frame_w",                &engine_defaults::blur_frame_w,                64,   1920},
+        {"sub_size_landscape",          &engine_defaults::sub_size_landscape,          8,    200},
+        {"sub_size_portrait",           &engine_defaults::sub_size_portrait,           8,    200},
+        {"note_size",                   &engine_defaults::note_size,                   8,    200},
+        {"clock_size_landscape",        &engine_defaults::clock_size_landscape,        8,    200},
+        {"clock_size_portrait",         &engine_defaults::clock_size_portrait,         8,    200},
+        {"card_size_landscape",         &engine_defaults::card_size_landscape,         8,    300},
+        {"card_size_portrait",          &engine_defaults::card_size_portrait,          8,    300},
+        {"live_resolution",             &engine_defaults::live_resolution,             120,  720},
+        {"live_max_ram_mb",             &engine_defaults::live_max_ram_mb,             64,   16384},
+        {"live_window_width_landscape", &engine_defaults::live_window_width_landscape, 240,  3840},
+        {"live_window_width_portrait",  &engine_defaults::live_window_width_portrait,  200,  2160},
+        {"live_window_max_height",      &engine_defaults::live_window_max_height,      240,  2160},
+        {"live_nudge_radius",           &engine_defaults::live_nudge_radius,           1,    300},
+    };
 
-    auto content = read_text(config_path);
-    if (!content) return fail(std::move(content.error()));
+    static constexpr double_field double_fields[] = {
+        {"speed_blur_threshold",       &engine_defaults::speed_blur_threshold,       1.0,    100.0},
+        {"gimbal_shift",               &engine_defaults::gimbal_shift,               0.0,    2000.0},
+        {"gimbal_angle",               &engine_defaults::gimbal_angle,               0.0,    1.5},
+        {"gimbal_strength",            &engine_defaults::gimbal_strength,            0.0,    2.0},
+        {"gimbal_zoom",                &engine_defaults::gimbal_zoom,                0.0,    50.0},
+        {"motion_margin",              &engine_defaults::motion_margin,              0.0,    10.0},
+        {"motion_pad",                 &engine_defaults::motion_pad,                 0.0,    10.0},
+        {"qsv_final_mbps",             &engine_defaults::qsv_final_mbps,             1.0,    200.0},
+        {"qsv_intermediate_mbps",      &engine_defaults::qsv_intermediate_mbps,      1.0,    200.0},
+        {"audio_fast_speed_threshold", &engine_defaults::audio_fast_speed_threshold, 1.0,    100.0},
+        {"audio_fast_gain_db",         &engine_defaults::audio_fast_gain_db,         -80.0,  20.0},
+        {"loudnorm_i",                 &engine_defaults::loudnorm_i,                 -70.0,  -5.0},
+        {"loudnorm_tp",                &engine_defaults::loudnorm_tp,                -9.0,   0.0},
+        {"loudnorm_lra",               &engine_defaults::loudnorm_lra,               1.0,    50.0},
+        {"audio_duck_db",              &engine_defaults::audio_duck_db,              -60.0,  0.0},
+        {"audio_threshold_db",         &engine_defaults::audio_threshold_db,         -90.0,  0.0},
+        {"audio_attack_ms",            &engine_defaults::audio_attack_ms,            1.0,    2000.0},
+        {"audio_release_ms",           &engine_defaults::audio_release_ms,           1.0,    5000.0},
+        {"audio_ceiling_db",           &engine_defaults::audio_ceiling_db,           -20.0,  0.0},
+        {"audio_rms_ms",               &engine_defaults::audio_rms_ms,               1.0,    500.0},
+        {"audio_lookahead_ms",         &engine_defaults::audio_lookahead_ms,         0.0,    500.0},
+        {"sub_y_landscape",            &engine_defaults::sub_y_landscape,            5.0,    99.0},
+        {"sub_y_portrait",             &engine_defaults::sub_y_portrait,             5.0,    99.0},
+        {"clock_duration",             &engine_defaults::clock_duration,             0.2,    60.0},
+        {"live_nudge_sigma2",          &engine_defaults::live_nudge_sigma2,          1.0,    100000.0},
+        {"live_nudge_xy_step",         &engine_defaults::live_nudge_xy_step,         0.5,    200.0},
+        {"live_nudge_angle_step",      &engine_defaults::live_nudge_angle_step,      0.0005, 0.2},
+    };
 
-    std::istringstream stream(*content);
+    static constexpr bool_field bool_fields[] = {
+        {"low_stabilize",  &engine_defaults::low_stabilize},
+        {"mid_stabilize",  &engine_defaults::mid_stabilize},
+        {"high_stabilize", &engine_defaults::high_stabilize},
+        {"high_loudnorm",  &engine_defaults::high_loudnorm},
+    };
+
+    static constexpr string_field string_fields[] = {
+        {"scale_flags_low",     &engine_defaults::scale_flags_low,     false, false},
+        {"scale_flags_high",    &engine_defaults::scale_flags_high,    false, false},
+        {"unsharp_filter",      &engine_defaults::unsharp_filter,      false, false},
+        {"speed_blur_filter",   &engine_defaults::speed_blur_filter,   false, false},
+        {"vidstab_interpol",    &engine_defaults::vidstab_interpol,    true,  false},
+        {"vidstab_crop",        &engine_defaults::vidstab_crop,        true,  false},
+        {"default_resolution",  &engine_defaults::default_resolution,  false, true},
+        {"low_preset",          &engine_defaults::low_preset,          true,  false},
+        {"low_audio_bitrate",   &engine_defaults::low_audio_bitrate,   false, false},
+        {"mid_preset",          &engine_defaults::mid_preset,          true,  false},
+        {"mid_audio_bitrate",   &engine_defaults::mid_audio_bitrate,   false, false},
+        {"high_preset",         &engine_defaults::high_preset,         true,  false},
+        {"high_audio_bitrate",  &engine_defaults::high_audio_bitrate,  false, false},
+        {"audio_polish_filter", &engine_defaults::audio_polish_filter, false, false},
+        {"journal_bg",          &engine_defaults::journal_bg,          false, false},
+        {"journal_border",      &engine_defaults::journal_border,      false, false},
+        {"blur_border",         &engine_defaults::blur_border,         false, false},
+        {"blur_bg_filter",      &engine_defaults::blur_bg_filter,      false, false},
+        {"font_name",           &engine_defaults::font_name,           false, true},
+        {"note_color",          &engine_defaults::note_color,          false, false},
+        {"card_bg",             &engine_defaults::card_bg,             false, false},
+    };
+
+    engine_defaults d;
+    std::istringstream stream{std::string(content)};
     int line_number = 0;
+
     for (std::string raw_line; std::getline(stream, raw_line);) {
         ++line_number;
         std::string line = trim(raw_line);
         if (line.empty() || line[0] == '#') continue;
 
-        auto equals = line.find('=');
-        if (equals == std::string::npos || equals == 0) {
-            return fail(std::format("defaults.cfg:{}: expected 'key = value'", line_number));
+        auto eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            return fail("defaults.cfg:{}: expected 'key = value'", line_number);
         }
 
-        std::string key = to_lower(trim(std::string_view(line).substr(0, equals)));
-        std::string value = trim(std::string_view(line).substr(equals + 1));
+        std::string key = to_lower(trim(std::string_view(line).substr(0, eq)));
+        std::string value = trim(std::string_view(line).substr(eq + 1));
         std::string ctx = std::format("defaults.cfg:{} {}", line_number, key);
 
-        auto set_int = [&](int& target, int min_v, int max_v) -> Status {
-            auto parsed = parse_number<int>(value, ctx);
-            if (!parsed) return fail(std::move(parsed.error()));
-            target = std::clamp(*parsed, min_v, max_v);
-            return {};
-        };
-        auto set_double = [&](double& target, double min_v, double max_v) -> Status {
-            auto parsed = parse_number<double>(value, ctx);
-            if (!parsed) return fail(std::move(parsed.error()));
-            target = std::clamp(*parsed, min_v, max_v);
-            return {};
-        };
-        auto set_bool = [&](bool& target) -> Status {
-            auto parsed = parse_bool_option(value, ctx);
-            if (!parsed) return fail(std::move(parsed.error()));
-            target = *parsed;
-            return {};
-        };
-
-        Status st;
-        if (key == "fps") st = set_int(d.fps, 1, 240);
-        else if (key == "scale_flags_low") d.scale_flags_low = value;
-        else if (key == "scale_flags_high") d.scale_flags_high = value;
-        else if (key == "unsharp_filter") d.unsharp_filter = value;
-        else if (key == "speed_blur_threshold") st = set_double(d.speed_blur_threshold, 1.0, 100.0);
-        else if (key == "speed_blur_filter") d.speed_blur_filter = value;
-        else if (key == "gimbal_radius") st = set_int(d.gimbal_radius, 3, 300);
-        else if (key == "gimbal_shift") st = set_double(d.gimbal_shift, 0.0, 2000.0);
-        else if (key == "gimbal_angle") st = set_double(d.gimbal_angle, 0.0, 1.5);
-        else if (key == "gimbal_strength") st = set_double(d.gimbal_strength, 0.0, 2.0);
-        else if (key == "gimbal_zoom") st = set_double(d.gimbal_zoom, 0.0, 50.0);
-        else if (key == "vidstab_shakiness") st = set_int(d.vidstab_shakiness, 1, 10);
-        else if (key == "vidstab_accuracy") st = set_int(d.vidstab_accuracy, 1, 15);
-        else if (key == "vidstab_stepsize") st = set_int(d.vidstab_stepsize, 1, 32);
-        else if (key == "vidstab_interpol") d.vidstab_interpol = to_lower(value);
-        else if (key == "vidstab_crop") d.vidstab_crop = to_lower(value);
-        else if (key == "motion_margin") st = set_double(d.motion_margin, 0.0, 10.0);
-        else if (key == "motion_pad") st = set_double(d.motion_pad, 0.0, 10.0);
-        else if (key == "default_resolution") { if (!value.empty()) d.default_resolution = value; }
-        else if (key == "low_codec" || key == "mid_codec" || key == "high_codec") {
-            std::string c = to_lower(value);
-            if (c != "x264" && c != "qsv") {
-                return fail(std::format("defaults.cfg:{}: invalid codec '{}' (expected x264 or qsv)", line_number, value));
+        if (key == "low_codec" || key == "mid_codec" || key == "high_codec") {
+            std::string codec = to_lower(value);
+            if (codec != "x264" && codec != "qsv") {
+                return fail("defaults.cfg:{}: invalid codec '{}' (expected x264 or qsv)", line_number, value);
             }
-            if (key == "low_codec") d.low_codec = std::move(c);
-            else if (key == "mid_codec") d.mid_codec = std::move(c);
-            else d.high_codec = std::move(c);
+            if (key == "low_codec") d.low_codec = std::move(codec);
+            else if (key == "mid_codec") d.mid_codec = std::move(codec);
+            else d.high_codec = std::move(codec);
+            continue;
         }
-        else if (key == "low_preset") d.low_preset = to_lower(value);
-        else if (key == "low_crf") st = set_int(d.low_crf, 0, 51);
-        else if (key == "low_audio_bitrate") d.low_audio_bitrate = value;
-        else if (key == "low_stabilize") st = set_bool(d.low_stabilize);
-        else if (key == "mid_preset") d.mid_preset = to_lower(value);
-        else if (key == "mid_crf") st = set_int(d.mid_crf, 0, 51);
-        else if (key == "mid_audio_bitrate") d.mid_audio_bitrate = value;
-        else if (key == "mid_stabilize") st = set_bool(d.mid_stabilize);
-        else if (key == "high_preset") d.high_preset = to_lower(value);
-        else if (key == "high_crf") st = set_int(d.high_crf, 0, 51);
-        else if (key == "high_audio_bitrate") d.high_audio_bitrate = value;
-        else if (key == "high_stabilize") st = set_bool(d.high_stabilize);
-        else if (key == "high_loudnorm") st = set_bool(d.high_loudnorm);
-        else if (key == "qsv_final_mbps") st = set_double(d.qsv_final_mbps, 1.0, 200.0);
-        else if (key == "qsv_intermediate_mbps") st = set_double(d.qsv_intermediate_mbps, 1.0, 200.0);
-        else if (key == "qsv_final_max_mbps") st = set_int(d.qsv_final_max_mbps, 2, 200);
-        else if (key == "qsv_intermediate_max_mbps") st = set_int(d.qsv_intermediate_max_mbps, 2, 200);
-        else if (key == "intermediate_crf_delta") st = set_int(d.intermediate_crf_delta, 0, 20);
-        else if (key == "intermediate_crf_min") st = set_int(d.intermediate_crf_min, 0, 51);
-        else if (key == "workers_x264") st = set_int(d.workers_x264, 1, 64);
-        else if (key == "workers_qsv") st = set_int(d.workers_qsv, 1, 16);
-        else if (key == "threads_card") st = set_int(d.threads_card, 1, 64);
-        else if (key == "threads_clip") st = set_int(d.threads_clip, 1, 64);
-        else if (key == "threads_detect") st = set_int(d.threads_detect, 1, 64);
-        else if (key == "threads_final") st = set_int(d.threads_final, 1, 64);
-        else if (key == "audio_polish_filter") d.audio_polish_filter = value;
-        else if (key == "audio_fast_speed_threshold") st = set_double(d.audio_fast_speed_threshold, 1.0, 100.0);
-        else if (key == "audio_fast_gain_db") st = set_double(d.audio_fast_gain_db, -80.0, 20.0);
-        else if (key == "loudnorm_i") st = set_double(d.loudnorm_i, -70.0, -5.0);
-        else if (key == "loudnorm_tp") st = set_double(d.loudnorm_tp, -9.0, 0.0);
-        else if (key == "loudnorm_lra") st = set_double(d.loudnorm_lra, 1.0, 50.0);
-        else if (key == "audio_duck_db") st = set_double(d.audio_duck_db, -60.0, 0.0);
-        else if (key == "audio_threshold_db") st = set_double(d.audio_threshold_db, -90.0, 0.0);
-        else if (key == "audio_attack_ms") st = set_double(d.audio_attack_ms, 1.0, 2000.0);
-        else if (key == "audio_release_ms") st = set_double(d.audio_release_ms, 1.0, 5000.0);
-        else if (key == "audio_ceiling_db") st = set_double(d.audio_ceiling_db, -20.0, 0.0);
-        else if (key == "audio_rms_ms") st = set_double(d.audio_rms_ms, 1.0, 500.0);
-        else if (key == "audio_lookahead_ms") st = set_double(d.audio_lookahead_ms, 0.0, 500.0);
-        else if (key == "journal_bg") d.journal_bg = value;
-        else if (key == "journal_border") d.journal_border = value;
-        else if (key == "journal_frame_h") st = set_int(d.journal_frame_h, 64, 1080);
-        else if (key == "journal_pos_x") st = set_int(d.journal_pos_x, 0, 1920);
-        else if (key == "blur_border") d.blur_border = value;
-        else if (key == "blur_frame_w") st = set_int(d.blur_frame_w, 64, 1920);
-        else if (key == "blur_bg_filter") d.blur_bg_filter = value;
-        else if (key == "font_name") { if (!value.empty()) d.font_name = value; }
-        else if (key == "sub_size_landscape") st = set_int(d.sub_size_landscape, 8, 200);
-        else if (key == "sub_size_portrait") st = set_int(d.sub_size_portrait, 8, 200);
-        else if (key == "sub_y_landscape") st = set_double(d.sub_y_landscape, 5.0, 99.0);
-        else if (key == "sub_y_portrait") st = set_double(d.sub_y_portrait, 5.0, 99.0);
-        else if (key == "note_size") st = set_int(d.note_size, 8, 200);
-        else if (key == "note_color") d.note_color = value;
-        else if (key == "clock_size_landscape") st = set_int(d.clock_size_landscape, 8, 200);
-        else if (key == "clock_size_portrait") st = set_int(d.clock_size_portrait, 8, 200);
-        else if (key == "clock_duration") st = set_double(d.clock_duration, 0.2, 60.0);
-        else if (key == "card_size_landscape") st = set_int(d.card_size_landscape, 8, 300);
-        else if (key == "card_size_portrait") st = set_int(d.card_size_portrait, 8, 300);
-        else if (key == "card_bg") d.card_bg = value;
-        else if (key == "live_resolution") st = set_int(d.live_resolution, 120, 720);
-        else if (key == "live_max_ram_mb") st = set_int(d.live_max_ram_mb, 64, 16384);
-        else if (key == "live_window_width_landscape") st = set_int(d.live_window_width_landscape, 240, 3840);
-        else if (key == "live_window_width_portrait") st = set_int(d.live_window_width_portrait, 200, 2160);
-        else if (key == "live_window_max_height") st = set_int(d.live_window_max_height, 240, 2160);
-        else if (key == "live_nudge_radius") st = set_int(d.live_nudge_radius, 1, 300);
-        else if (key == "live_nudge_sigma2") st = set_double(d.live_nudge_sigma2, 1.0, 100000.0);
-        else if (key == "live_nudge_xy_step") st = set_double(d.live_nudge_xy_step, 0.5, 200.0);
-        else if (key == "live_nudge_angle_step") st = set_double(d.live_nudge_angle_step, 0.0005, 0.2);
-        else return fail(std::format("defaults.cfg:{}: unknown key '{}'", line_number, key));
+        if (key == "live_backend") {
+            std::string backend = to_lower(value);
+            if (backend != "auto" && backend != "d3d11" && backend != "gl") {
+                return fail("defaults.cfg:{}: invalid live_backend '{}' (expected auto, d3d11, or gl)", line_number, value);
+            }
+            d.live_backend = std::move(backend);
+            continue;
+        }
 
-        if (!st) return fail(std::move(st.error()));
+        bool matched = false;
+        for (const auto& f : int_fields) {
+            if (key == f.key) {
+                auto parsed = parse_number<int>(value, ctx);
+                if (!parsed) return fail(std::move(parsed.error()));
+                d.*(f.member) = std::clamp(*parsed, f.min_v, f.max_v);
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+
+        for (const auto& f : double_fields) {
+            if (key == f.key) {
+                auto parsed = parse_number<double>(value, ctx);
+                if (!parsed) return fail(std::move(parsed.error()));
+                d.*(f.member) = std::clamp(*parsed, f.min_v, f.max_v);
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+
+        for (const auto& f : bool_fields) {
+            if (key == f.key) {
+                auto parsed = parse_bool(value, ctx);
+                if (!parsed) return fail(std::move(parsed.error()));
+                d.*(f.member) = *parsed;
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+
+        for (const auto& f : string_fields) {
+            if (key == f.key) {
+                if (!f.non_empty || !value.empty()) {
+                    d.*(f.member) = f.lower ? to_lower(value) : value;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return fail("defaults.cfg:{}: unknown key '{}'", line_number, key);
     }
     return d;
 }
 
-Result<Workspace> Workspace::open() {
-    Workspace workspace;
-    workspace.edit_directory = find_edit_directory();
-    workspace.root_directory = workspace.edit_directory.has_parent_path()
-        ? workspace.edit_directory.parent_path()
-        : workspace.edit_directory;
-    workspace.work_directory = workspace.edit_directory / "work";
-    workspace.trf_raw_directory = workspace.work_directory / "trf_raw";
-    workspace.trf_gimbal_directory = workspace.work_directory / "trf_gimbal";
-    workspace.output_directory = workspace.edit_directory / "out";
+result<engine_defaults> load_engine_defaults(const std::filesystem::path& config_path) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(config_path, error)) return engine_defaults{};
+    auto content = read_text(config_path);
+    if (!content) return fail(std::move(content.error()));
+    return parse_engine_defaults(*content);
+}
 
-    auto loaded = load_project_config(workspace.edit_directory / "project.cfg", workspace.root_directory);
+result<workspace> workspace::open() {
+    workspace ws;
+    ws.edit_directory = find_edit_directory();
+    ws.root_directory = ws.edit_directory.has_parent_path()
+        ? ws.edit_directory.parent_path()
+        : ws.edit_directory;
+    ws.work_directory = ws.edit_directory / "work";
+    ws.trf_raw_directory = ws.work_directory / "trf_raw";
+    ws.trf_gimbal_directory = ws.work_directory / "trf_gimbal";
+    ws.output_directory = ws.edit_directory / "out";
+
+    auto loaded = load_project_config(ws.edit_directory / "project.cfg", ws.root_directory);
     if (!loaded) return fail(std::move(loaded.error()));
-    workspace.config = std::move(*loaded);
+    ws.config = std::move(*loaded);
 
     std::error_code cfg_err;
-    auto defaults_path = workspace.edit_directory / "defaults.cfg";
+    auto defaults_path = ws.edit_directory / "defaults.cfg";
     if (!std::filesystem::is_regular_file(defaults_path, cfg_err)) {
-        auto exe_defaults = executable_directory() / "defaults.cfg";
+        auto exe_defaults = process::executable().parent_path() / "defaults.cfg";
         if (std::filesystem::is_regular_file(exe_defaults, cfg_err)) {
             defaults_path = exe_defaults;
         }
     }
     auto loaded_defaults = load_engine_defaults(defaults_path);
     if (!loaded_defaults) return fail(std::move(loaded_defaults.error()));
-    workspace.defaults = std::move(*loaded_defaults);
+    ws.defaults = std::move(*loaded_defaults);
 
-    for (const auto& folder : workspace.config.media_directories) {
-        workspace.search_directories.push_back(
-            folder.is_absolute() ? folder : (workspace.root_directory / folder));
+    for (const auto& folder : ws.config.media_directories) {
+        ws.search_directories.push_back(
+            folder.is_absolute() ? folder : (ws.root_directory / folder));
     }
-    workspace.search_directories.push_back(workspace.root_directory);
+    ws.search_directories.push_back(ws.root_directory);
 
     std::error_code error;
     for (const auto& directory : {
-             workspace.work_directory,
-             workspace.trf_raw_directory,
-             workspace.trf_gimbal_directory,
-             workspace.output_directory}) {
+             ws.work_directory,
+             ws.trf_raw_directory,
+             ws.trf_gimbal_directory,
+             ws.output_directory}) {
         std::filesystem::create_directories(directory, error);
     }
-    return workspace;
+    return ws;
 }
 
-Result<std::filesystem::path> Workspace::resolve_media(std::string_view name) const {
-    auto path = to_path(name);
+result<std::filesystem::path> workspace::resolve_media(std::string_view name) const {
+    auto p = filesystem::path(name);
     std::error_code error;
-    if (path.is_absolute() && std::filesystem::is_regular_file(path, error)) {
-        auto canonical = std::filesystem::weakly_canonical(path, error);
-        return error ? path : canonical;
+    if (p.is_absolute() && std::filesystem::is_regular_file(p, error)) {
+        auto canonical = std::filesystem::weakly_canonical(p, error);
+        return error ? p : canonical;
     }
     for (const auto& directory : search_directories) {
-        auto candidate = directory / path;
+        auto candidate = directory / p;
         if (std::filesystem::is_regular_file(candidate, error)) {
             auto canonical = std::filesystem::weakly_canonical(candidate, error);
             return error ? candidate : canonical;
         }
     }
-    return fail(std::format("Media file not found: {}", name));
+    return fail("Media file not found: {}", name);
 }
 
-Result<std::filesystem::path> Workspace::resolve_audio(std::string_view name) const {
+result<std::filesystem::path> workspace::resolve_audio(std::string_view name) const {
     if (auto media = resolve_media(name)) return media;
 
-    auto local = edit_directory / to_path(name);
+    auto local = edit_directory / filesystem::path(name);
     std::error_code error;
     if (std::filesystem::is_regular_file(local, error)) {
         auto canonical = std::filesystem::weakly_canonical(local, error);
@@ -552,36 +594,36 @@ Result<std::filesystem::path> Workspace::resolve_audio(std::string_view name) co
     }
 
     if (auto music = find_music(name)) return *music;
-    return fail(std::format("Audio file not found: {}", name));
+    return fail("Audio file not found: {}", name);
 }
 
-std::string Workspace::media_key(const std::filesystem::path& source) const {
+std::string workspace::media_key(const std::filesystem::path& source) const {
     std::error_code error;
     auto canonical = std::filesystem::weakly_canonical(source, error);
     if (error) canonical = source;
     auto relative = std::filesystem::relative(canonical, root_directory, error);
-    return to_lower(to_posix(!error && !relative.empty() ? relative : canonical));
+    return to_lower(to_slash(!error && !relative.empty() ? relative : canonical));
 }
 
-std::optional<std::filesystem::path> Workspace::find_music(std::string_view name) const {
-    auto direct = to_path(name);
+std::optional<std::filesystem::path> workspace::find_music(std::string_view name) const {
+    auto direct = filesystem::path(name);
     std::error_code error;
     if (std::filesystem::is_regular_file(direct, error)) return direct;
     if (config.music_directory.empty() || !std::filesystem::exists(config.music_directory, error)) {
         return std::nullopt;
     }
 
-    std::string target_name = to_lower(to_utf8(direct.filename()));
+    std::string target_name = to_lower(filesystem::utf8(direct.filename()));
     for (const auto& entry : std::filesystem::recursive_directory_iterator(config.music_directory, error)) {
-        if (entry.is_regular_file(error) && to_lower(to_utf8(entry.path().filename())) == target_name) {
+        if (entry.is_regular_file(error) && to_lower(filesystem::utf8(entry.path().filename())) == target_name) {
             return entry.path();
         }
     }
     return std::nullopt;
 }
 
-int read_jpeg_orientation(const std::filesystem::path& path) {
-    std::ifstream stream(path, std::ios::binary);
+int read_jpeg_orientation(const std::filesystem::path& file_path) {
+    std::ifstream stream(file_path, std::ios::binary);
     std::uint8_t marker[2]{};
     if (!stream.read(reinterpret_cast<char*>(marker), 2) || marker[0] != 0xFF || marker[1] != 0xD8) {
         return 1;
@@ -637,24 +679,38 @@ int read_jpeg_orientation(const std::filesystem::path& path) {
     return 1;
 }
 
-export Result<MediaInfo> probe_media(const std::filesystem::path& path) {
+std::string probe_cache_key(const std::filesystem::path& file_path) {
+    std::string fp = file_fingerprint(file_path);
+    if (fp == "0:0") return {};
+    return filesystem::utf8(file_path) + "|" + fp;
+}
+
+export result<media_info> probe_media(const std::filesystem::path& file_path) {
+    std::string cache_key = probe_cache_key(file_path);
+    if (!cache_key.empty()) {
+        std::lock_guard lock(probe_cache_mutex);
+        if (auto found = probe_cache.find(cache_key); found != probe_cache.end()) {
+            return found->second;
+        }
+    }
+
     auto output = capture_text({
         "ffprobe", "-v", "error",
         "-show_entries",
         "format=duration:format_tags=creation_time:stream=codec_type,width,height,duration:stream_tags=rotate,creation_time:stream_side_data=rotation",
-        "-of", "default=noprint_wrappers=0", to_utf8(path)
+        "-of", "default=noprint_wrappers=0", filesystem::utf8(file_path)
     });
     if (!output) return fail(std::move(output.error()));
 
-    MediaInfo info;
+    media_info info;
     int rotation = 0;
     bool has_rotation = false;
     bool found_video = false;
     double stream_duration = 0.0;
     double format_duration = 0.0;
 
-    enum class Section { None, Stream, Format };
-    Section section = Section::None;
+    enum class section_kind { none, stream, format };
+    section_kind section = section_kind::none;
     std::string cur_type;
     int cur_width = 0;
     int cur_height = 0;
@@ -690,7 +746,7 @@ export Result<MediaInfo> probe_media(const std::filesystem::path& path) {
         if (line.empty()) continue;
 
         if (line == "[STREAM]") {
-            section = Section::Stream;
+            section = section_kind::stream;
             cur_type.clear();
             cur_width = 0;
             cur_height = 0;
@@ -702,27 +758,27 @@ export Result<MediaInfo> probe_media(const std::filesystem::path& path) {
         }
         if (line == "[/STREAM]") {
             commit_stream();
-            section = Section::None;
+            section = section_kind::none;
             continue;
         }
         if (line == "[FORMAT]") {
-            section = Section::Format;
+            section = section_kind::format;
             continue;
         }
         if (line == "[/FORMAT]") {
-            section = Section::None;
+            section = section_kind::none;
             continue;
         }
         if (line.front() == '[') continue;
 
-        auto equals = line.find('=');
-        if (equals == std::string::npos) continue;
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
 
-        std::string key = to_lower(trim(std::string_view(line).substr(0, equals)));
-        std::string value = trim(std::string_view(line).substr(equals + 1));
+        std::string key = to_lower(trim(std::string_view(line).substr(0, eq)));
+        std::string value = trim(std::string_view(line).substr(eq + 1));
         if (value.empty() || value == "N/A") continue;
 
-        if (section == Section::Stream) {
+        if (section == section_kind::stream) {
             if (key == "codec_type") {
                 cur_type = to_lower(value);
             } else if (key == "width") {
@@ -739,7 +795,7 @@ export Result<MediaInfo> probe_media(const std::filesystem::path& path) {
             } else if (key == "tag:creation_time" && !cur_clock) {
                 cur_clock = parse_iso_clock_seconds(value);
             }
-        } else if (section == Section::Format) {
+        } else if (section == section_kind::format) {
             if (key == "duration") {
                 if (auto parsed = parse_number<double>(value, "ffprobe duration")) format_duration = *parsed;
             } else if (key == "tag:creation_time" && !info.start_clock_seconds) {
@@ -752,46 +808,90 @@ export Result<MediaInfo> probe_media(const std::filesystem::path& path) {
     if (std::abs(rotation) % 180 == 90) {
         std::swap(info.width, info.height);
     } else if (!has_rotation) {
-        std::string extension = to_lower(to_utf8(path.extension()));
+        std::string extension = to_lower(filesystem::utf8(file_path.extension()));
         if (extension == ".jpg" || extension == ".jpeg") {
-            int orientation = read_jpeg_orientation(path);
+            int orientation = read_jpeg_orientation(file_path);
             if (orientation >= 5 && orientation <= 8) std::swap(info.width, info.height);
         }
     }
     info.vertical = info.height > info.width;
+
+    if (!cache_key.empty()) {
+        std::lock_guard lock(probe_cache_mutex);
+        probe_cache[cache_key] = info;
+    }
     return info;
 }
 
-export Result<double> probe_duration(const std::filesystem::path& path) {
-    auto stream_text = capture_text({
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", to_utf8(path)
-    });
-    if (stream_text) {
-        std::string trimmed = trim(*stream_text);
-        if (!trimmed.empty() && trimmed != "N/A") {
-            if (auto duration = parse_number<double>(trimmed, "stream duration")) return *duration;
+export result<double> probe_duration(const std::filesystem::path& file_path) {
+    std::string cache_key = probe_cache_key(file_path);
+    if (!cache_key.empty()) {
+        std::lock_guard lock(probe_cache_mutex);
+        if (auto found = probe_cache.find(cache_key); found != probe_cache.end() && found->second.duration > 0.0) {
+            return found->second.duration;
         }
     }
 
-    auto format_text = capture_text({
+    auto output = capture_text({
         "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", to_utf8(path)
+        "-show_entries", "format=duration:stream=codec_type,duration",
+        "-of", "default=noprint_wrappers=0", filesystem::utf8(file_path)
     });
-    if (!format_text) return fail(std::move(format_text.error()));
-    return parse_number<double>(*format_text, "format duration");
+    if (!output) return fail(std::move(output.error()));
+
+    enum class section_kind { none, stream, format };
+    section_kind section = section_kind::none;
+    std::string cur_type;
+    double cur_dur = 0.0;
+    double video_dur = 0.0;
+    double format_dur = 0.0;
+    bool found_video = false;
+
+    std::istringstream stream(*output);
+    for (std::string raw_line; std::getline(stream, raw_line);) {
+        std::string line = trim(raw_line);
+        if (line.empty()) continue;
+        if (line == "[STREAM]") { section = section_kind::stream; cur_type.clear(); cur_dur = 0.0; continue; }
+        if (line == "[/STREAM]") {
+            if (cur_type == "video" && !found_video) {
+                found_video = true;
+                video_dur = cur_dur;
+            }
+            section = section_kind::none;
+            continue;
+        }
+        if (line == "[FORMAT]") { section = section_kind::format; continue; }
+        if (line == "[/FORMAT]") { section = section_kind::none; continue; }
+
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = to_lower(trim(std::string_view(line).substr(0, eq)));
+        std::string value = trim(std::string_view(line).substr(eq + 1));
+        if (value.empty() || value == "N/A") continue;
+
+        if (section == section_kind::stream) {
+            if (key == "codec_type") cur_type = to_lower(value);
+            else if (key == "duration") {
+                if (auto parsed = parse_number<double>(value, "stream duration")) cur_dur = *parsed;
+            }
+        } else if (section == section_kind::format && key == "duration") {
+            if (auto parsed = parse_number<double>(value, "format duration")) format_dur = *parsed;
+        }
+    }
+
+    double duration = video_dur > 0.0 ? video_dur : format_dur;
+    if (duration <= 0.0) return fail("Unable to read duration: {}", filesystem::utf8(file_path));
+    return duration;
 }
 
-export Result<RenderConfig> build_render_config(std::string_view resolution,
-                                                bool portrait,
-                                                int stabilize_override,
-                                                std::string_view codec_override,
-                                                int crf_override,
-                                                int workers,
-                                                const EngineDefaults& defaults = {}) {
-    RenderConfig config;
+export result<render_config> build_render_config(std::string_view resolution,
+                                                 bool portrait,
+                                                 std::optional<bool> stabilize_override,
+                                                 std::string_view codec_override,
+                                                 std::optional<int> crf_override,
+                                                 int workers,
+                                                 const engine_defaults& defaults = {}) {
+    render_config config;
     config.fps = std::clamp(defaults.fps, 1, 240);
     config.workers = std::max(1, workers);
     config.qsv_final_mbps = defaults.qsv_final_mbps;
@@ -822,7 +922,7 @@ export Result<RenderConfig> build_render_config(std::string_view resolution,
     }
 
     if (raw_width < 16 || raw_height < 16) {
-        return fail(std::format("Invalid --resolution '{}': dimensions must be at least 16x16", resolution));
+        return fail("Invalid --resolution '{}': dimensions must be at least 16x16", resolution);
     }
 
     config.width = even_size(raw_width);
@@ -850,10 +950,13 @@ export Result<RenderConfig> build_render_config(std::string_view resolution,
         config.loudnorm = defaults.high_loudnorm;
     }
 
-    if (stabilize_override >= 0) config.stabilize = (stabilize_override == 1);
+    if (stabilize_override) config.stabilize = *stabilize_override;
     if (codec_override != "auto") config.codec = std::string(codec_override);
-    if (crf_override > 0) {
-        config.crf = crf_override;
+    if (crf_override) {
+        if (*crf_override < 0 || *crf_override > 51) {
+            return fail("Invalid --crf {}: expected 0..51", *crf_override);
+        }
+        config.crf = *crf_override;
         config.custom_crf = true;
     }
     config.tag = config.fps == 30
@@ -862,28 +965,24 @@ export Result<RenderConfig> build_render_config(std::string_view resolution,
     return config;
 }
 
-export bool has_qsv_encoder() {
-    std::string output;
-    auto code = run_process({
+bool probe_qsv_mode(bool test_icq) {
+    std::vector<std::string> cmd = {
         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", "color=c=black:s=128x128:r=30:d=0.04",
-        "-frames:v", "1", "-c:v", "h264_qsv", "-pix_fmt", "nv12", "-f", "null", "-"
-    }, {}, true, &output, nullptr);
+        "-frames:v", "1", "-c:v", "h264_qsv"
+    };
+    if (test_icq) cmd.insert(cmd.end(), {"-global_quality", "22"});
+    cmd.insert(cmd.end(), {"-pix_fmt", "nv12", "-f", "null", "-"});
+    std::string output;
+    auto code = process::run(cmd, {}, true, &output, nullptr);
     return code.has_value() && *code == 0;
 }
 
-export bool has_qsv_icq_encoder() {
-    std::string output;
-    auto code = run_process({
-        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", "color=c=black:s=128x128:r=30:d=0.04",
-        "-frames:v", "1", "-c:v", "h264_qsv", "-global_quality", "22", "-pix_fmt", "nv12", "-f", "null", "-"
-    }, {}, true, &output, nullptr);
-    return code.has_value() && *code == 0;
-}
+export bool has_qsv_encoder() { return probe_qsv_mode(false); }
+export bool has_qsv_icq_encoder() { return probe_qsv_mode(true); }
 
-export Status encode_video(std::vector<std::string> command,
-                           const RenderConfig& config,
+export status encode_video(std::vector<std::string> command,
+                           const render_config& config,
                            bool is_final,
                            const std::filesystem::path& output_path,
                            const std::filesystem::path& working_directory,
@@ -907,7 +1006,7 @@ export Status encode_video(std::vector<std::string> command,
                 "-pix_fmt", "nv12",
                 "-fps_mode", "cfr", "-r", fps_str,
                 "-video_track_timescale", timescale_str,
-                to_utf8(output_path)
+                filesystem::utf8(output_path)
             });
         } else {
             double base_mbps = is_final ? config.qsv_final_mbps : config.qsv_intermediate_mbps;
@@ -924,7 +1023,7 @@ export Status encode_video(std::vector<std::string> command,
                 "-pix_fmt", "nv12",
                 "-fps_mode", "cfr", "-r", fps_str,
                 "-video_track_timescale", timescale_str,
-                to_utf8(output_path)
+                filesystem::utf8(output_path)
             });
         }
     } else {
@@ -938,7 +1037,7 @@ export Status encode_video(std::vector<std::string> command,
             "-pix_fmt", "yuv420p",
             "-fps_mode", "cfr", "-r", fps_str,
             "-video_track_timescale", timescale_str,
-            to_utf8(output_path)
+            filesystem::utf8(output_path)
         });
     }
     return run_checked(command, working_directory, tag);
