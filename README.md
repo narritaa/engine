@@ -1,21 +1,29 @@
 # Preface
 
-Script-driven video edit engine.
+Script-driven video edit engine with a pure-RAM C++23 core shared between Native CLI and WebAssembly.
 
-System requirements:
-- Compiler: GCC 15+ (C++23 modules)
-- Runtime: `ffmpeg` & `ffprobe` in `PATH` (auto-prompted or installed via `engine setup` / `--install`)
+## Architecture
 
-Install GCC (Windows, if missing):
-- `winget install BrechtSanders.WinLibs.POSIX.UCRT`
+- `src/core/`: Pure-RAM C++23 modules (`text`, `defaults`, `gimbal`, `audio`, `script`, `subtitle`) — zero OS, filesystem, or FFmpeg dependencies.
+- `src/host/`: Desktop/CLI layer (`platform`, `system`, `project`, `media`) for Windows/POSIX filesystem, FFmpeg/ffprobe filter builders, and streaming WAV I/O.
+- `src/preview/`: Real-time stabilization preview (`backend` with Direct3D 11 + OpenGL fallback, `live`).
+- `src/app/`: CLI workflow orchestrator (`render`, `scan`, `mix-audio`).
+- `src/api.cpp`: Handle-based C ABI entry point (for WebAssembly / FFI hosts such as HTML-in-Canvas + WebCodecs).
 
-## Build
+## Build (Native)
 
-`build.bat` auto-detects `g++` from `PATH` (override with the `Compiler` env var; falls back to `D:\GCC\bin\g++.exe`). Output: `build\bin\engine.exe`.
+System requirements: GCC 15+ (C++23 modules) and `ffmpeg`/`ffprobe` in `PATH` (auto-prompted or installed via `engine setup` / `--install`).
 
 ```bat
 build.bat
 build.bat clean && build.bat
+```
+
+## Build (WebAssembly)
+
+```bat
+python build_wasm.py --check   # Verify pure-RAM core + C ABI with local GCC 15+
+python build_wasm.py           # Build build_wasm/engine.js + build_wasm/engine.wasm via Emscripten (em++)
 ```
 
 ## CLI
@@ -65,4 +73,11 @@ music track.mp3 | from_id | to_id | source_start | volume_db | [fade_in] | [fade
 ## Config
 
 - `project.cfg`: Per-project configuration (`default_script`, `music_dir`, `media_dir`, `speaker`, `clock`).
-- `defaults.cfg` (optional, placed in `edit/` or next to `engine.exe`): Override built-in engine defaults (`fps`, encode profiles, gimbal, audio DSP, layout/ASS, `live`).
+- `defaults.cfg`: Optional hierarchical defaults (`video.*`, `gimbal.*`, `vidstab.*`, `encode.*`, `audio.*`, `layout.*`, `preview.*`).
+
+## C ABI / WASM Exports (`src/api.cpp`)
+
+- Memory & result: `mem_alloc`, `mem_free`, `last_error`, `result_ptr`, `result_size`
+- Script & subtitles: `script_parse_json`, `subtitles_build`
+- Motion & gimbal: `tracker_create`, `tracker_push_luma`, `tracker_push_rgba`, `tracker_finish`, `tracker_destroy`, `trf_parse`, `trf_frame_count`, `trf_frame_width`, `trf_frame_height`, `trf_solve`, `trf_destroy`
+- Audio DSP: `mixer_create`, `mixer_lookahead_frames`, `mixer_process_f32`, `mixer_flush_f32`, `mixer_destroy`

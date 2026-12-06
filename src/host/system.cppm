@@ -1,23 +1,20 @@
-export module core.system;
+export module host.system;
 
 import std;
 import core.text;
-export import core.platform;
+export import host.platform;
 
-std::mutex key_table_mutex;
-std::unordered_map<std::string, std::shared_ptr<std::mutex>> key_locks;
-std::atomic<std::uint64_t> temp_counter{0};
+static std::mutex key_table_mutex;
+static std::unordered_map<std::string, std::mutex> key_locks;
+static std::atomic<std::uint64_t> temp_counter{0};
 
-std::string tail_lines(std::string_view text, std::size_t max_lines = 3) {
+static std::string tail_lines(std::string_view text, std::size_t max_lines = 3) {
     std::vector<std::string> lines;
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        auto nl = text.find('\n', pos);
-        std::string line = trim(nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos));
+    for_each_line(text, [&](int, std::string_view raw) {
+        std::string line = trim(raw);
         if (!line.empty()) lines.push_back(std::move(line));
-        if (nl == std::string_view::npos) break;
-        pos = nl + 1;
-    }
+        return true;
+    });
     std::string out;
     std::size_t start = lines.size() > max_lines ? lines.size() - max_lines : 0;
     for (std::size_t i = start; i < lines.size(); ++i) {
@@ -27,10 +24,11 @@ std::string tail_lines(std::string_view text, std::size_t max_lines = 3) {
     return out;
 }
 
-std::string format_command_failure(std::string_view label, int code, std::string_view detail) {
+static std::string format_command_failure(std::string_view label, int code, std::string_view detail) {
     std::string tail = tail_lines(detail);
-    if (tail.empty()) return std::format("{} failed (exit {})", label, code);
-    return std::format("{} failed (exit {})\n{}", label, code, tail);
+    return tail.empty()
+        ? std::format("{} failed (exit {})", label, code)
+        : std::format("{} failed (exit {})\n{}", label, code, tail);
 }
 
 export std::string to_slash(const std::filesystem::path& value) {
@@ -41,28 +39,26 @@ export std::string to_slash(const std::filesystem::path& value) {
 
 export std::filesystem::path temp_path(const std::filesystem::path& target, std::string_view suffix = ".tmp") {
     auto seq = temp_counter.fetch_add(1, std::memory_order_relaxed);
-    auto result = target;
-    result += std::format(".{}.{}{}", process::id(), seq, suffix);
-    return result;
+    auto out = target;
+    out += std::format(".{}.{}{}", process::id(), seq, suffix);
+    return out;
 }
 
-export result<std::string> read_text(const std::filesystem::path& value) {
-    std::ifstream stream(value, std::ios::binary);
+export result<std::vector<std::uint8_t>> read_bytes(const std::filesystem::path& value) {
+    std::ifstream stream(value, std::ios::binary | std::ios::ate);
     if (!stream) return fail("Open failed: {}", filesystem::utf8(value));
+    std::streampos end = stream.tellg();
+    if (end < 0) return fail("Read failed: {}", filesystem::utf8(value));
 
-    std::string content((std::istreambuf_iterator<char>(stream)), {});
-    if (stream.bad()) return fail("Read failed: {}", filesystem::utf8(value));
-
-    if (content.size() >= 3 &&
-        static_cast<std::uint8_t>(content[0]) == 0xEF &&
-        static_cast<std::uint8_t>(content[1]) == 0xBB &&
-        static_cast<std::uint8_t>(content[2]) == 0xBF) {
-        content.erase(0, 3);
+    std::vector<std::uint8_t> content(static_cast<std::size_t>(end));
+    stream.seekg(0, std::ios::beg);
+    if (!content.empty() && !stream.read(reinterpret_cast<char*>(content.data()), std::streamsize(content.size()))) {
+        return fail("Read failed: {}", filesystem::utf8(value));
     }
     return content;
 }
 
-export status write_text(const std::filesystem::path& value, std::string_view content, bool write_bom = false) {
+export status write_bytes(const std::filesystem::path& value, std::span<const std::uint8_t> content) {
     std::error_code error;
     if (value.has_parent_path()) std::filesystem::create_directories(value.parent_path(), error);
 
@@ -70,8 +66,9 @@ export status write_text(const std::filesystem::path& value, std::string_view co
     {
         std::ofstream stream(staging, std::ios::binary | std::ios::trunc);
         if (!stream) return fail("Write failed: {}", filesystem::utf8(value));
-        if (write_bom) stream.write("\xEF\xBB\xBF", 3);
-        stream.write(content.data(), std::streamsize(content.size()));
+        if (!content.empty()) {
+            stream.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+        }
         stream.flush();
         if (!stream.good()) {
             stream.close();
@@ -80,6 +77,29 @@ export status write_text(const std::filesystem::path& value, std::string_view co
         }
     }
     return filesystem::replace(staging, value);
+}
+
+export result<std::string> read_text(const std::filesystem::path& value) {
+    auto bytes = read_bytes(value);
+    if (!bytes) return fail(std::move(bytes.error()));
+
+    std::size_t skip = (bytes->size() >= 3 && (*bytes)[0] == 0xEF && (*bytes)[1] == 0xBB && (*bytes)[2] == 0xBF) ? 3 : 0;
+    return std::string(reinterpret_cast<const char*>(bytes->data() + skip), bytes->size() - skip);
+}
+
+export status write_text(const std::filesystem::path& value, std::string_view content, bool write_bom = false) {
+    if (!write_bom) {
+        return write_bytes(value, std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(content.data()), content.size()));
+    }
+    std::vector<std::uint8_t> buf;
+    buf.reserve(content.size() + 3);
+    buf.push_back(0xEF);
+    buf.push_back(0xBB);
+    buf.push_back(0xBF);
+    const auto* ptr = reinterpret_cast<const std::uint8_t*>(content.data());
+    buf.insert(buf.end(), ptr, ptr + content.size());
+    return write_bytes(value, buf);
 }
 
 export bool valid_file(const std::filesystem::path& value, std::uintmax_t minimum_bytes = 1000) {
@@ -99,46 +119,41 @@ export std::string file_fingerprint(const std::filesystem::path& value) {
     return std::format("{}:{}", size, ticks);
 }
 
-export std::shared_ptr<std::mutex> lock_for_key(const std::string& key) {
+export std::mutex& lock_for_key(const std::string& key) {
     std::lock_guard lock(key_table_mutex);
-    auto& entry = key_locks[key];
-    if (!entry) entry = std::shared_ptr<std::mutex>(new std::mutex());
-    return entry;
+    return key_locks.try_emplace(key).first->second;
 }
 
 export status run_checked(const std::vector<std::string>& arguments,
                           const std::filesystem::path& working_directory = {},
                           std::string_view tag = {}) {
-    std::string output;
-    auto code = process::run(arguments, working_directory, true, &output, nullptr);
-    if (!code) return fail(std::move(code.error()));
-    if (*code != 0) {
-        std::string_view label = tag.empty() ? (arguments.empty() ? std::string_view("command") : std::string_view(arguments[0])) : tag;
-        return fail(format_command_failure(label, *code, output));
+    auto res = process::run(arguments, working_directory, true, process::capture_mode::text, false);
+    if (!res) return fail(std::move(res.error()));
+    if (res->exit_code != 0) {
+        std::string_view label = tag.empty()
+            ? (arguments.empty() ? std::string_view("command") : std::string_view(arguments[0]))
+            : tag;
+        return fail(format_command_failure(label, res->exit_code, res->text));
     }
     return {};
 }
 
 export result<std::string> capture_text(const std::vector<std::string>& arguments) {
-    std::string output;
-    std::string err_output;
-    auto code = process::run(arguments, {}, false, &output, nullptr, &err_output);
-    if (!code) return fail(std::move(code.error()));
-    if (*code != 0) {
-        return fail(format_command_failure(arguments.empty() ? "command" : arguments[0], *code, err_output));
+    auto res = process::run(arguments, {}, false, process::capture_mode::text, true);
+    if (!res) return fail(std::move(res.error()));
+    if (res->exit_code != 0) {
+        return fail(format_command_failure(arguments.empty() ? "command" : arguments[0], res->exit_code, res->error_text));
     }
-    return output;
+    return std::move(res->text);
 }
 
 export result<std::vector<std::uint8_t>> capture_bytes(const std::vector<std::string>& arguments) {
-    std::vector<std::uint8_t> output;
-    std::string err_output;
-    auto code = process::run(arguments, {}, false, nullptr, &output, &err_output);
-    if (!code) return fail(std::move(code.error()));
-    if (*code != 0) {
-        return fail(format_command_failure(arguments.empty() ? "command" : arguments[0], *code, err_output));
+    auto res = process::run(arguments, {}, false, process::capture_mode::binary, true);
+    if (!res) return fail(std::move(res.error()));
+    if (res->exit_code != 0) {
+        return fail(format_command_failure(arguments.empty() ? "command" : arguments[0], res->exit_code, res->error_text));
     }
-    return output;
+    return std::move(res->bytes);
 }
 
 export status ensure_package(std::string_view name,
@@ -157,9 +172,7 @@ export status ensure_package(std::string_view name,
     }
 
     auto found = package::find(name);
-    if (!found) {
-        return fail("Missing {} (install '{}' and add to PATH)", missing_list, name);
-    }
+    if (!found) return fail("Missing {} (install '{}' and add to PATH)", missing_list, name);
 
     std::string cmd_line;
     for (std::size_t i = 0; i < found->command.size(); ++i) {

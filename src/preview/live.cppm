@@ -2,15 +2,17 @@ export module preview.live;
 
 import std;
 import core.text;
-import core.system;
-import media.project;
-import media.gimbal;
+import core.defaults;
+import core.gimbal;
+import host.system;
+import host.project;
+import host.media;
 import preview.backend;
 
-constexpr double radians_to_degrees = 180.0 / std::numbers::pi;
+static constexpr double radians_to_degrees = 180.0 / std::numbers::pi;
 
 struct live_session {
-    const workspace* ws = nullptr;
+    const workspace& ws;
     std::filesystem::path trf_output;
     std::filesystem::path config_output;
     std::filesystem::path nudge_output;
@@ -37,6 +39,8 @@ struct live_session {
     bool needs_redraw = true;
     std::string note;
 
+    explicit live_session(const workspace& workspace_ref) : ws(workspace_ref) {}
+
     void apply_nudge(double dx, double dy, double da, bool apply_all) {
         if (apply_all) {
             for (std::size_t i = 0; i < nudge_x.size(); ++i) {
@@ -45,8 +49,9 @@ struct live_session {
                 nudge_angle[i] += da;
             }
         } else {
-            int radius = ws ? ws->defaults.live_nudge_radius : 25;
-            double sigma2 = ws ? std::max(1.0, ws->defaults.live_nudge_sigma2) : 200.0;
+            const auto& nudge = ws.defaults.preview.nudge;
+            int radius = nudge.radius;
+            double sigma2 = std::max(1.0, nudge.sigma_squared);
             int center = frame_offset + int(current_frame);
             for (int offset = -radius; offset <= radius; ++offset) {
                 int idx = center + offset;
@@ -65,11 +70,10 @@ struct live_session {
 
     void save() {
         if (dirty) {
-            traj = solve_trajectory(trf, gimbal, &nudge_x, &nudge_y, &nudge_angle);
+            traj = solve_trajectory(trf, gimbal, nudge_x, nudge_y, nudge_angle);
             dirty = false;
         }
 
-        // Write nudge & config before TRF so TRF always has the newest mtime.
         if (auto st = save_nudge(nudge_output, nudge_x, nudge_y, nudge_angle); !st) {
             note = "SAVE FAILED";
             emit(diag_level::error, "{}", st.error());
@@ -96,7 +100,7 @@ struct live_session {
         }
 
         std::error_code dir_err;
-        for (const auto& directory : std::filesystem::directory_iterator(ws->work_directory, dir_err)) {
+        for (const auto& directory : std::filesystem::directory_iterator(ws.work_directory, dir_err)) {
             std::error_code entry_err;
             if (!directory.is_directory(entry_err)) continue;
             if (!filesystem::utf8(directory.path().filename()).starts_with("win_")) continue;
@@ -120,6 +124,7 @@ struct live_session {
         note.clear();
         needs_redraw = true;
 
+        const auto& nudge = ws.defaults.preview.nudge;
         switch (key) {
             case key_code::escape:
                 if (unsaved && !confirm_quit) {
@@ -186,22 +191,22 @@ struct live_session {
                 show_grid = !show_grid;
                 break;
             case key_code::j:
-                apply_nudge(ws->defaults.live_nudge_xy_step, 0.0, 0.0, shift);
+                apply_nudge(nudge.shift_step, 0.0, 0.0, shift);
                 break;
             case key_code::l:
-                apply_nudge(-ws->defaults.live_nudge_xy_step, 0.0, 0.0, shift);
+                apply_nudge(-nudge.shift_step, 0.0, 0.0, shift);
                 break;
             case key_code::i:
-                apply_nudge(0.0, ws->defaults.live_nudge_xy_step, 0.0, shift);
+                apply_nudge(0.0, nudge.shift_step, 0.0, shift);
                 break;
             case key_code::k:
-                apply_nudge(0.0, -ws->defaults.live_nudge_xy_step, 0.0, shift);
+                apply_nudge(0.0, -nudge.shift_step, 0.0, shift);
                 break;
             case key_code::u:
-                apply_nudge(0.0, 0.0, ws->defaults.live_nudge_angle_step, shift);
+                apply_nudge(0.0, 0.0, nudge.angle_step, shift);
                 break;
             case key_code::o:
-                apply_nudge(0.0, 0.0, -ws->defaults.live_nudge_angle_step, shift);
+                apply_nudge(0.0, 0.0, -nudge.angle_step, shift);
                 break;
             case key_code::digit_0:
                 std::ranges::fill(nudge_x, 0.0);
@@ -236,12 +241,12 @@ export status run_live(const workspace& ws, const std::vector<std::string>& argu
     if (*end_time <= *start_time) return fail("End time must be greater than start time");
 
     const auto& d = ws.defaults;
-    const int fps = std::clamp(d.fps, 1, 240);
+    const int fps = std::clamp(d.video.fps, 1, 240);
     const auto frame_step = std::chrono::microseconds(std::llround(1000000.0 / double(fps)));
-    const std::uint64_t max_preview_bytes = std::uint64_t(std::max(64, d.live_max_ram_mb)) << 20;
+    const std::uint64_t max_preview_bytes = std::uint64_t(std::max(64, d.preview.max_memory_mb)) << 20;
 
-    int preview_side = std::clamp(d.live_resolution, 120, 720);
-    auto backend = parse_graphics_backend(d.live_backend);
+    int preview_side = std::clamp(d.preview.resolution, 120, 720);
+    auto backend = parse_graphics_backend(d.preview.backend);
     if (!backend) return fail(std::move(backend.error()));
 
     for (std::size_t i = 5; i < arguments.size(); ++i) {
@@ -289,15 +294,14 @@ export status run_live(const workspace& ws, const std::vector<std::string>& argu
     auto raw_trf = ensure_raw_trf(ws, *source, window);
     if (!raw_trf) return fail(std::move(raw_trf.error()));
 
-    live_session session;
-    session.ws = &ws;
+    live_session session(ws);
     session.media = *media;
     session.window = window;
     session.trf_output = ws.trf_gimbal_directory / ("w_" + window.key + ".trf");
     session.config_output = ws.trf_gimbal_directory / ("w_" + window.key + ".cfg");
     session.nudge_output = ws.trf_gimbal_directory / ("w_" + window.key + ".nudge");
 
-    auto loaded_settings = load_gimbal_settings(session.config_output, default_gimbal_settings(d));
+    auto loaded_settings = load_gimbal_settings(session.config_output, d.gimbal);
     if (!loaded_settings) return fail(std::move(loaded_settings.error()));
     session.gimbal = *loaded_settings;
 
@@ -325,11 +329,10 @@ export status run_live(const workspace& ws, const std::vector<std::string>& argu
         apply_preview_size(preview_side);
     }
 
-    // Decode from the exact window anchor used by vidstabdetect to prevent VFR frame drift.
     std::string filter = std::format(
         "fps={},trim=start={}:duration={},setpts=PTS-STARTPTS,scale={}:{}:flags={}",
         fps, format_number(relative_start), format_number(effective_end - *start_time),
-        session.preview_width, session.preview_height, d.scale_flags_low);
+        session.preview_width, session.preview_height, d.video.scale_low);
 
     auto decoded_rgba = capture_bytes({
         "ffmpeg", "-v", "error", "-nostdin",
@@ -346,10 +349,10 @@ export status run_live(const workspace& ws, const std::vector<std::string>& argu
     session.frame_count = session.rgba_frames.size() / frame_bytes;
     if (session.frame_count == 0) return fail("Preview decoded 0 frames");
 
-    int win_w = media->vertical ? d.live_window_width_portrait : d.live_window_width_landscape;
+    int win_w = media->vertical ? d.preview.width_portrait : d.preview.width_landscape;
     int win_h = int(std::lround(win_w / aspect));
-    if (win_h > d.live_window_max_height) {
-        win_h = d.live_window_max_height;
+    if (win_h > d.preview.max_height) {
+        win_h = d.preview.max_height;
         win_w = int(std::lround(win_h * aspect));
     }
 
@@ -393,7 +396,7 @@ export status run_live(const workspace& ws, const std::vector<std::string>& argu
 
         if (session.dirty) {
             session.traj = solve_trajectory(session.trf, session.gimbal,
-                                            &session.nudge_x, &session.nudge_y, &session.nudge_angle);
+                                            session.nudge_x, session.nudge_y, session.nudge_angle);
             session.dirty = false;
             session.needs_redraw = true;
         }

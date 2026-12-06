@@ -19,7 +19,7 @@ export module preview.backend;
 
 import std;
 import core.text;
-import core.system;
+import host.system;
 
 export enum class graphics_backend {
     auto_select,
@@ -75,11 +75,11 @@ using d3d_compile_fn = HRESULT(WINAPI*)(
     LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
     LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
-constexpr GUID iid_id3d11_texture2d = {
+static constexpr GUID iid_id3d11_texture2d = {
     0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}
 };
 
-constexpr const char* preview_hlsl = R"(
+static constexpr const char* preview_hlsl = R"(
 cbuffer Params : register(b0) {
     float4 xform;
     float4 shift;
@@ -128,20 +128,20 @@ struct cb_params {
 };
 
 template <typename ComPtr>
-void safe_release(ComPtr*& ptr) noexcept {
+static void safe_release(ComPtr*& ptr) noexcept {
     if (ptr) {
         ptr->Release();
         ptr = nullptr;
     }
 }
 
-int next_power_of_two(int value) noexcept {
+static int next_power_of_two(int value) noexcept {
     int p = 1;
     while (p < value) p <<= 1;
     return p;
 }
 
-key_code map_win32_key(WPARAM wp) noexcept {
+static key_code map_win32_key(WPARAM wp) noexcept {
     switch (wp) {
         case VK_ESCAPE:    return key_code::escape;
         case VK_SPACE:     return key_code::space;
@@ -341,10 +341,10 @@ struct d3d11_state {
         context->Unmap(tex, 0);
     }
 
-    void write_cb(const cb_params& params) noexcept {
+    void write_cb(const cb_params& cb) noexcept {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(context->Map(cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            std::memcpy(mapped.pData, &params, sizeof(params));
+            std::memcpy(mapped.pData, &cb, sizeof(cb));
             context->Unmap(cbuf, 0);
         }
     }
@@ -389,37 +389,34 @@ struct d3d11_state {
         context->PSSetShaderResources(0, 1, &srv);
         context->PSSetSamplers(0, 1, &sampler);
 
-        // 1. Clear active frame rectangle to black (matches vidstabtransform crop=black).
-        cb_params params{};
-        params.xform[0] = float(aspect);
-        params.xform[1] = 1.0f;
-        params.xform[2] = 1.0f;
-        params.shift[3] = 0.0f;
-        params.color[3] = 1.0f;
-        write_cb(params);
+        cb_params cb{};
+        cb.xform[0] = float(aspect);
+        cb.xform[1] = 1.0f;
+        cb.xform[2] = 1.0f;
+        cb.shift[3] = 0.0f;
+        cb.color[3] = 1.0f;
+        write_cb(cb);
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         context->Draw(4, 0);
 
-        // 2. Draw stabilized or raw frame quad.
         double rad = xf.stabilized ? (xf.angle_deg * std::numbers::pi / 180.0) : 0.0;
-        params.xform[0] = float(aspect);
-        params.xform[1] = xf.stabilized ? float(xf.scale) : 1.0f;
-        params.xform[2] = float(std::cos(rad));
-        params.xform[3] = float(std::sin(rad));
-        params.shift[0] = xf.stabilized ? float(-xf.shift_x_norm * 2.0 * aspect) : 0.0f;
-        params.shift[1] = xf.stabilized ? float(+xf.shift_y_norm * 2.0) : 0.0f;
-        params.shift[3] = 1.0f;
-        write_cb(params);
+        cb.xform[0] = float(aspect);
+        cb.xform[1] = xf.stabilized ? float(xf.scale) : 1.0f;
+        cb.xform[2] = float(std::cos(rad));
+        cb.xform[3] = float(std::sin(rad));
+        cb.shift[0] = xf.stabilized ? float(-xf.shift_x_norm * 2.0 * aspect) : 0.0f;
+        cb.shift[1] = xf.stabilized ? float(+xf.shift_y_norm * 2.0) : 0.0f;
+        cb.shift[3] = 1.0f;
+        write_cb(cb);
         context->Draw(4, 0);
 
-        // 3. Optional 3x3 alignment grid.
         if (xf.show_grid) {
-            params.shift[3] = 2.0f;
-            params.color[0] = 0.25f;
-            params.color[1] = 0.85f;
-            params.color[2] = 0.55f;
-            params.color[3] = 1.0f;
-            write_cb(params);
+            cb.shift[3] = 2.0f;
+            cb.color[0] = 0.25f;
+            cb.color[1] = 0.85f;
+            cb.color[2] = 0.55f;
+            cb.color[3] = 1.0f;
+            write_cb(cb);
             context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
             context->Draw(12, 0);
         }
@@ -577,7 +574,7 @@ struct preview_window_impl {
     }
 };
 
-LRESULT CALLBACK preview_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+static LRESULT CALLBACK preview_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
@@ -623,8 +620,6 @@ struct preview_window_impl {};
 
 #endif
 
-struct preview_window_impl;
-
 export class preview_window {
 public:
     preview_window() noexcept;
@@ -649,25 +644,13 @@ public:
     bool wait_event(std::optional<std::chrono::milliseconds> timeout) noexcept;
 
 private:
-    preview_window_impl* impl_ = nullptr;
+    std::unique_ptr<preview_window_impl> impl_;
 };
 
 preview_window::preview_window() noexcept = default;
-
-preview_window::~preview_window() noexcept {
-    delete impl_;
-}
-
-preview_window::preview_window(preview_window&& other) noexcept
-    : impl_(std::exchange(other.impl_, nullptr)) {}
-
-preview_window& preview_window::operator=(preview_window&& other) noexcept {
-    if (this != &other) {
-        delete impl_;
-        impl_ = std::exchange(other.impl_, nullptr);
-    }
-    return *this;
-}
+preview_window::~preview_window() noexcept = default;
+preview_window::preview_window(preview_window&& other) noexcept = default;
+preview_window& preview_window::operator=(preview_window&& other) noexcept = default;
 
 result<preview_window> preview_window::create(int window_width,
                                               int window_height,
@@ -717,7 +700,7 @@ result<preview_window> preview_window::create(int window_width,
     }
 
     preview_window win;
-    win.impl_ = impl.release();
+    win.impl_ = std::move(impl);
     return win;
 #else
     (void)window_width;

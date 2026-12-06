@@ -18,14 +18,7 @@ std::unexpected<std::string> fail(std::format_string<Args...> fmt, Args&&... arg
     return std::unexpected(std::format(fmt, std::forward<Args>(args)...));
 }
 
-// --- Diagnostics (core emits structured messages; host decides formatting) ---
-
-export enum class diag_level {
-    info,
-    ok,
-    warn,
-    error
-};
+export enum class diag_level { info, ok, warn, error };
 
 export struct diag_message {
     diag_level level = diag_level::info;
@@ -34,8 +27,8 @@ export struct diag_message {
 
 export using diag_sink = std::function<void(const diag_message&)>;
 
-std::mutex diag_mutex;
-diag_sink active_diag_sink;
+static std::mutex diag_mutex;
+static diag_sink active_diag_sink;
 
 export void set_diag_sink(diag_sink sink) {
     std::lock_guard lock(diag_mutex);
@@ -57,44 +50,54 @@ void emit(diag_level level, std::format_string<Args...> fmt, Args&&... args) {
     emit(level, std::format(fmt, std::forward<Args>(args)...));
 }
 
-// --- Endian-safe binary helpers ---
-
 export template <typename T>
     requires (std::integral<T> || std::floating_point<T>) && (!std::same_as<T, bool>)
-T read_le(const void* source) noexcept {
+T read_le(std::span<const std::uint8_t> bytes, std::size_t offset = 0) noexcept {
     T value{};
-    if constexpr (std::endian::native == std::endian::little) {
-        std::memcpy(&value, source, sizeof(T));
-    } else if constexpr (std::integral<T>) {
-        std::memcpy(&value, source, sizeof(T));
-        value = std::byteswap(value);
-    } else {
-        using bits_t = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
-        static_assert(sizeof(T) == 4 || sizeof(T) == 8);
-        bits_t bits{};
-        std::memcpy(&bits, source, sizeof(bits_t));
-        value = std::bit_cast<T>(std::byteswap(bits));
+    if (offset > bytes.size() || bytes.size() - offset < sizeof(T)) return value;
+    std::memcpy(&value, bytes.data() + offset, sizeof(T));
+    if constexpr (std::endian::native != std::endian::little) {
+        if constexpr (std::integral<T>) {
+            value = std::byteswap(value);
+        } else {
+            using bits_t = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+            value = std::bit_cast<T>(std::byteswap(std::bit_cast<bits_t>(value)));
+        }
     }
     return value;
 }
 
 export template <typename T>
     requires (std::integral<T> || std::floating_point<T>) && (!std::same_as<T, bool>)
-void write_le(void* dest, T value) noexcept {
-    if constexpr (std::endian::native == std::endian::little) {
-        std::memcpy(dest, &value, sizeof(T));
-    } else if constexpr (std::integral<T>) {
-        value = std::byteswap(value);
-        std::memcpy(dest, &value, sizeof(T));
-    } else {
-        using bits_t = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
-        static_assert(sizeof(T) == 4 || sizeof(T) == 8);
-        bits_t bits = std::byteswap(std::bit_cast<bits_t>(value));
-        std::memcpy(dest, &bits, sizeof(bits_t));
+void write_le(std::span<std::uint8_t> bytes, std::size_t offset, T value) noexcept {
+    if (offset > bytes.size() || bytes.size() - offset < sizeof(T)) return;
+    if constexpr (std::endian::native != std::endian::little) {
+        if constexpr (std::integral<T>) {
+            value = std::byteswap(value);
+        } else {
+            using bits_t = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+            value = std::bit_cast<T>(std::byteswap(std::bit_cast<bits_t>(value)));
+        }
     }
+    std::memcpy(bytes.data() + offset, &value, sizeof(T));
 }
 
-// --- Text & parsing utilities ---
+export template <class Fn>
+void for_each_line(std::string_view text, Fn&& fn) {
+    std::size_t pos = 0;
+    int line_number = 0;
+    while (pos < text.size()) {
+        auto nl = text.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos)
+            ? text.substr(pos)
+            : text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        ++line_number;
+        if (!fn(line_number, line)) break;
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+}
 
 export std::string trim(std::string_view text) {
     auto first = text.find_first_not_of(" \t\r\n");
@@ -181,9 +184,7 @@ export std::vector<std::string> tokenize_key_values(std::string_view text) {
     std::size_t length = text.size();
 
     while (i < length) {
-        while (i < length && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) {
-            ++i;
-        }
+        while (i < length && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
         if (i >= length) break;
 
         std::string token;
@@ -195,14 +196,8 @@ export std::vector<std::string> tokenize_key_values(std::string_view text) {
                 i += 2;
                 continue;
             }
-            if (ch == '"') {
-                in_quote = !in_quote;
-                ++i;
-                continue;
-            }
-            if (!in_quote && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')) {
-                break;
-            }
+            if (ch == '"') { in_quote = !in_quote; ++i; continue; }
+            if (!in_quote && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')) break;
             token.push_back(ch);
             ++i;
         }
@@ -273,6 +268,27 @@ export std::string escape_filter(std::string_view text) {
             out.push_back('\\');
         }
         out.push_back(ch);
+    }
+    return out;
+}
+
+export std::string escape_json(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (unsigned char ch : text) {
+        switch (ch) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) std::format_to(std::back_inserter(out), "\\u{:04x}", ch);
+                else out.push_back(char(ch));
+                break;
+        }
     }
     return out;
 }

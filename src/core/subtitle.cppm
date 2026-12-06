@@ -1,14 +1,12 @@
-export module media.subtitle;
+export module core.subtitle;
 
 import std;
 import core.text;
-import core.system;
-import media.project;
-import app.script;
+import core.defaults;
+import core.script;
 
-export struct timeline_entry {
-    const clip* item = nullptr;
-    std::filesystem::path video_path;
+export struct timeline_clip {
+    std::size_t clip_index = 0;
     double start = 0.0;
     double end = 0.0;
     double duration = 0.0;
@@ -21,45 +19,38 @@ export struct subtitle_output {
     std::size_t event_count = 0;
 };
 
-std::string format_ass_time(double seconds) {
+static std::string format_ass_time(double seconds) {
     long long cs = std::llround(std::max(0.0, seconds) * 100.0);
     return std::format("{}:{:02}:{:02}.{:02}", cs / 360000, (cs / 6000) % 60, (cs / 100) % 60, cs % 100);
 }
 
-std::string format_srt_time(double seconds) {
+static std::string format_srt_time(double seconds) {
     long long ms = std::llround(std::max(0.0, seconds) * 1000.0);
     return std::format("{:02}:{:02}:{:02},{:03}", ms / 3600000, (ms / 60000) % 60, (ms / 1000) % 60, ms % 1000);
 }
 
-bool valid_hex6(std::string_view text) noexcept {
-    if (text.size() != 6) return false;
-    return std::ranges::all_of(text, [](unsigned char ch) { return std::isxdigit(ch) != 0; });
-}
-
-std::string hex_to_ass_bgr(std::string hex) {
+static std::string hex_to_ass_bgr(std::string hex) {
     if (!hex.empty() && hex[0] == '#') hex.erase(0, 1);
-    if (!valid_hex6(hex)) hex = "FFFFFF";
+    if (hex.size() != 6 || !std::ranges::all_of(hex, [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+        hex = "FFFFFF";
+    }
     return "&H00" + to_upper(hex.substr(4, 2) + hex.substr(2, 2) + hex.substr(0, 2));
 }
 
-std::string sanitize_ass_name(std::string_view text) {
+static std::string sanitize_ass_name(std::string_view text) {
     std::string out;
     out.reserve(text.size());
-    for (char ch : text) {
-        if (ch == ',' || ch == '\r' || ch == '\n') out.push_back(' ');
-        else out.push_back(ch);
-    }
+    for (char ch : text) out.push_back((ch == ',' || ch == '\r' || ch == '\n') ? ' ' : ch);
     return trim(out);
 }
 
-std::string escape_ass(std::string_view text) {
+static std::string escape_ass(std::string_view text) {
     std::string out;
     out.reserve(text.size() + 8);
     for (std::size_t i = 0; i < text.size(); ++i) {
         char ch = text[i];
         if (ch == '\\') {
             out.push_back('\\');
-            // Insert U+2060 Word Joiner before N/n/h so libass renders a literal backslash.
             if (i + 1 < text.size() && (text[i + 1] == 'N' || text[i + 1] == 'n' || text[i + 1] == 'h')) {
                 out += "\xE2\x81\xA0";
             }
@@ -76,51 +67,51 @@ std::string escape_ass(std::string_view text) {
     return out;
 }
 
-std::string_view base_filename(std::string_view path_text) noexcept {
-    auto slash = path_text.find_last_of("/\\");
-    return slash == std::string_view::npos ? path_text : path_text.substr(slash + 1);
-}
-
-std::string resolve_clock_label(const timeline_entry& entry, const project_config& config) {
-    const clip& c = *entry.item;
+static std::string resolve_clock_label(const clip& c,
+                                       std::optional<int> source_clock_seconds,
+                                       const std::unordered_map<std::string, int>& start_clocks) {
     if (!c.clock_text.empty()) return c.clock_text;
 
     std::optional<int> base_seconds;
-    std::string filename = to_lower(std::string(base_filename(c.source)));
-    if (auto found = config.start_clocks.find(filename); found != config.start_clocks.end()) {
+    auto slash = c.source.find_last_of("/\\");
+    std::string filename = to_lower(slash == std::string::npos ? c.source : c.source.substr(slash + 1));
+    if (auto found = start_clocks.find(filename); found != start_clocks.end()) {
         base_seconds = found->second;
-    } else if (entry.source_clock_seconds) {
-        base_seconds = *entry.source_clock_seconds;
+    } else if (source_clock_seconds) {
+        base_seconds = *source_clock_seconds;
     }
-
     if (!base_seconds) return {};
+
     int clock_seconds = (*base_seconds + int(c.start)) % 86400;
     if (clock_seconds < 0) clock_seconds += 86400;
     return std::format("{:02}:{:02}", (clock_seconds / 3600) % 24, (clock_seconds / 60) % 60);
 }
 
-export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeline,
+export subtitle_output build_subtitles(std::span<const timeline_clip> timeline,
                                        const script_document& document,
-                                       const project_config& config,
+                                       const std::unordered_map<std::string, int>& start_clocks,
                                        const engine_defaults& defaults,
                                        int play_width,
                                        int play_height,
                                        bool include_srt = false) {
     bool portrait = play_height > play_width;
-    std::unordered_map<std::string, const timeline_entry*> timeline_by_id;
+    std::unordered_map<std::string, std::size_t> timeline_by_id;
     timeline_by_id.reserve(timeline.size());
-    for (const auto& entry : timeline) {
-        timeline_by_id[entry.item->id] = &entry;
+    for (std::size_t i = 0; i < timeline.size(); ++i) {
+        if (timeline[i].clip_index < document.clips.size()) {
+            timeline_by_id[document.clips[timeline[i].clip_index].id] = i;
+        }
     }
 
-    int sub_size = portrait ? defaults.sub_size_portrait : defaults.sub_size_landscape;
-    int clk_size = portrait ? defaults.clock_size_portrait : defaults.clock_size_landscape;
-    int card_size = portrait ? defaults.card_size_portrait : defaults.card_size_landscape;
-    int note_size = defaults.note_size;
-    std::string font = sanitize_ass_name(defaults.font_name);
+    const auto& style = defaults.layout.style;
+    int sub_size = portrait ? style.subtitle_portrait : style.subtitle_landscape;
+    int clk_size = portrait ? style.clock_portrait : style.clock_landscape;
+    int card_size = portrait ? style.card_portrait : style.card_landscape;
+    int note_size = style.note_size;
+    std::string font = sanitize_ass_name(style.font);
 
-    subtitle_output result_out;
-    auto& ass = result_out.ass;
+    subtitle_output out;
+    auto& ass = out.ass;
     ass.reserve(4096);
     std::format_to(
         std::back_inserter(ass),
@@ -144,13 +135,14 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
     std::vector<std::tuple<double, double, std::string>> srt_entries;
 
     for (const auto& entry : timeline) {
-        const clip& c = *entry.item;
+        if (entry.clip_index >= document.clips.size()) continue;
+        const clip& c = document.clips[entry.clip_index];
+
         if (c.kind == clip_kind::card && (!c.title.empty() || !c.subtitle.empty())) {
             std::string body = escape_ass(c.title);
             if (!c.subtitle.empty()) {
                 std::format_to(std::back_inserter(body), "\\N{{\\fs{}\\b0\\c&H0098E0FF&}}{}",
-                               std::max(16, int(std::lround(card_size * 0.53))),
-                               escape_ass(c.subtitle));
+                               std::max(16, int(std::lround(card_size * 0.53))), escape_ass(c.subtitle));
             }
             double start = entry.start + 0.15;
             double end = std::max(entry.start + 0.4, entry.end - 0.15);
@@ -162,10 +154,10 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
         }
 
         if (c.show_clock && entry.duration >= 0.6) {
-            std::string label = resolve_clock_label(entry, config);
+            std::string label = resolve_clock_label(c, entry.source_clock_seconds, start_clocks);
             if (!label.empty()) {
                 double start = entry.start + 0.2;
-                double end = std::min(entry.end - 0.1, start + std::max(0.2, defaults.clock_duration));
+                double end = std::min(entry.end - 0.1, start + std::max(0.2, style.clock_duration));
                 events.emplace_back(
                     start,
                     std::format("Dialogue: 5,{},{},Clk,CLK,0,0,0,,{{\\fad(300,350)}}{}",
@@ -174,23 +166,18 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
         }
     }
 
-    struct placed_subtitle {
-        const subtitle_entry* sub = nullptr;
-        double start = 0.0;
-        double end = 0.0;
-    };
-
+    struct placed_subtitle { std::size_t index; double start; double end; };
     std::vector<placed_subtitle> placed;
     placed.reserve(document.subtitles.size());
-    for (const auto& sub : document.subtitles) {
+    for (std::size_t i = 0; i < document.subtitles.size(); ++i) {
+        const auto& sub = document.subtitles[i];
         auto found = timeline_by_id.find(sub.clip_id);
         if (found == timeline_by_id.end()) continue;
-        const timeline_entry& entry = *found->second;
+        const timeline_clip& entry = timeline[found->second];
         double start = entry.start + std::max(0.0, sub.start);
         double end = std::min(entry.end, entry.start + (sub.end > 0.0 ? sub.end : entry.duration));
-        if (end - start >= 0.25) placed.push_back({&sub, start, end});
+        if (end - start >= 0.25) placed.push_back({i, start, end});
     }
-
     std::ranges::sort(placed, [](const placed_subtitle& a, const placed_subtitle& b) {
         return a.start != b.start ? a.start < b.start : a.end < b.end;
     });
@@ -203,9 +190,7 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
             auto nl = text.find('\n', pos);
             std::string_view seg = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
             std::size_t chars = 0;
-            for (unsigned char ch : seg) {
-                if ((ch & 0xC0) != 0x80 && ch != '\r') ++chars;
-            }
+            for (unsigned char ch : seg) if ((ch & 0xC0) != 0x80 && ch != '\r') ++chars;
             lines += std::max(1, int(std::ceil(double(chars) * double(fs) * 0.52 / usable_width)));
             if (nl == std::string_view::npos) break;
             pos = nl + 1;
@@ -217,14 +202,14 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
     std::vector<double> slot_ends;
     std::vector<int> slot_heights;
     for (const auto& item : placed) {
-        const subtitle_entry& sub = *item.sub;
+        const subtitle_entry& sub = document.subtitles[item.index];
         int font_size = sub.font_size > 0 ? sub.font_size : sub_size;
         int sec_size = std::max(22, int(font_size * 0.74));
-        int block_height = estimate_lines(sub.primary_text, font_size) * int(std::lround(font_size * 1.25));
+        int block_h = estimate_lines(sub.primary_text, font_size) * int(std::lround(font_size * 1.25));
         if (!sub.secondary_text.empty()) {
-            block_height += estimate_lines(sub.secondary_text, sec_size) * int(std::lround(sec_size * 1.25));
+            block_h += estimate_lines(sub.secondary_text, sec_size) * int(std::lround(sec_size * 1.25));
         }
-        block_height = std::max(min_slot_step, block_height + 24);
+        block_h = std::max(min_slot_step, block_h + 24);
 
         int slot = sub.slot;
         if (slot < 0) {
@@ -232,7 +217,7 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
                 if (slot_ends[i] <= item.start + 0.04) {
                     slot = int(i);
                     slot_ends[i] = item.end;
-                    slot_heights[i] = block_height;
+                    slot_heights[i] = block_h;
                     break;
                 }
             }
@@ -240,11 +225,11 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
                 if (slot_ends.size() < 3) {
                     slot = int(slot_ends.size());
                     slot_ends.push_back(item.end);
-                    slot_heights.push_back(block_height);
+                    slot_heights.push_back(block_h);
                 } else {
                     slot = 2;
                     slot_ends[2] = std::max(slot_ends[2], item.end);
-                    slot_heights[2] = std::max(slot_heights[2], block_height);
+                    slot_heights[2] = std::max(slot_heights[2], block_h);
                 }
             }
         } else {
@@ -254,23 +239,19 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
                 slot_heights.resize(std::size_t(slot) + 1, min_slot_step);
             }
             slot_ends[std::size_t(slot)] = std::max(slot_ends[std::size_t(slot)], item.end);
-            slot_heights[std::size_t(slot)] = block_height;
+            slot_heights[std::size_t(slot)] = block_h;
         }
 
         std::string color = "#FFFFFF";
-        if (!sub.color.empty()) {
-            color = sub.color;
-        } else if (auto found = document.speakers.find(sub.speaker); found != document.speakers.end()) {
-            color = found->second;
-        }
+        if (!sub.color.empty()) color = sub.color;
+        else if (auto found = document.speakers.find(sub.speaker); found != document.speakers.end()) color = found->second;
 
         int y_offset = 0;
         for (int s = 0; s < slot; ++s) {
             bool active_below = (std::size_t(s) < slot_ends.size() && slot_ends[std::size_t(s)] > item.start + 0.04);
             y_offset += active_below ? slot_heights[std::size_t(s)] : min_slot_step;
         }
-        double default_y = portrait ? defaults.sub_y_portrait : defaults.sub_y_landscape;
-        double y_percent = sub.y_percent > 0.0 ? sub.y_percent : default_y;
+        double y_percent = sub.y_percent > 0.0 ? sub.y_percent : (portrait ? style.subtitle_y_portrait : style.subtitle_y_landscape);
         int y_pos = std::clamp(int(std::lround(play_height * y_percent / 100.0)) - y_offset, 80, play_height - 30);
         int x_pos = int(play_width * (portrait ? 0.46 : 0.5));
 
@@ -284,8 +265,7 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
             item.start,
             std::format("Dialogue: 2,{},{},Sub,{},0,0,0,,{{\\an2\\pos({},{})\\fs{}\\b{}\\i{}\\c{}&\\fad(70,70)}}{}",
                         format_ass_time(item.start), format_ass_time(item.end), sanitize_ass_name(sub.speaker),
-                        x_pos, y_pos, font_size,
-                        sub.bold ? 1 : 0, sub.italic ? 1 : 0,
+                        x_pos, y_pos, font_size, sub.bold ? 1 : 0, sub.italic ? 1 : 0,
                         hex_to_ass_bgr(color), body));
 
         if (include_srt) {
@@ -298,7 +278,7 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
     for (const auto& note : document.notes) {
         auto found = timeline_by_id.find(note.clip_id);
         if (found == timeline_by_id.end()) continue;
-        const timeline_entry& entry = *found->second;
+        const timeline_clip& entry = timeline[found->second];
         double start = entry.start + std::max(0.0, note.start);
         double end = std::min(entry.end, entry.start + (note.end > 0.0 ? note.end : entry.duration));
         if (end - start < 0.2) continue;
@@ -320,42 +300,17 @@ export subtitle_output build_subtitles(const std::vector<timeline_entry>& timeli
     }
 
     std::ranges::stable_sort(events, [](const auto& a, const auto& b) { return a.first < b.first; });
-    for (const auto& [_, line] : events) {
-        ass += line;
-        ass.push_back('\n');
-    }
+    for (const auto& [_, line] : events) { ass += line; ass.push_back('\n'); }
 
     if (include_srt) {
-        auto& srt = result_out.srt;
-        srt.reserve(srt_entries.size() * 64);
+        out.srt.reserve(srt_entries.size() * 64);
         for (std::size_t i = 0; i < srt_entries.size(); ++i) {
             const auto& [start, end, text] = srt_entries[i];
-            std::format_to(std::back_inserter(srt), "{}\n{} --> {}\n{}\n\n",
+            std::format_to(std::back_inserter(out.srt), "{}\n{} --> {}\n{}\n\n",
                            i + 1, format_srt_time(start), format_srt_time(end), text);
         }
     }
 
-    result_out.event_count = events.size();
-    return result_out;
-}
-
-export result<std::size_t> write_subtitles(const std::vector<timeline_entry>& timeline,
-                                           const script_document& document,
-                                           const project_config& config,
-                                           const engine_defaults& defaults,
-                                           int play_width,
-                                           int play_height,
-                                           const std::filesystem::path& ass_path,
-                                           const std::filesystem::path& srt_path) {
-    auto built = build_subtitles(timeline, document, config, defaults, play_width, play_height, !srt_path.empty());
-
-    if (auto st = write_text(ass_path, built.ass, true); !st) {
-        return fail(std::move(st.error()));
-    }
-    if (!srt_path.empty()) {
-        if (auto st = write_text(srt_path, built.srt, false); !st) {
-            return fail(std::move(st.error()));
-        }
-    }
-    return built.event_count;
+    out.event_count = events.size();
+    return out;
 }

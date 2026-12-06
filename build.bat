@@ -35,24 +35,26 @@ if not exist gcm.cache\std.gcm (
     "%Compiler%" %Flags% -fsearch-include-path -c bits/std.cc -o std.o || exit /b 1
 )
 
-call :Compile ..\src\core\text.cppm       text.o     || exit /b 1
-call :Compile ..\src\core\platform.cppm   platform.o || exit /b 1
-call :Compile ..\src\core\system.cppm     system.o   || exit /b 1
-call :Compile ..\src\media\project.cppm   project.o  || exit /b 1
-call :Compile ..\src\media\gimbal.cppm    gimbal.o   || exit /b 1
-call :Compile ..\src\media\audio.cppm     audio.o    || exit /b 1
-call :Compile ..\src\app\script.cppm      script.o   || exit /b 1
-call :Compile ..\src\media\subtitle.cppm  subtitle.o || exit /b 1
-call :Compile ..\src\preview\backend.cppm backend.o  || exit /b 1
-call :Compile ..\src\preview\live.cppm    live.o     || exit /b 1
-call :Compile ..\src\app\render.cppm      render.o   || exit /b 1
-call :Compile ..\src\main.cpp             main.o     || exit /b 1
+call :Compile ..\src\core\text.cppm       core_text.o     || exit /b 1
+call :Compile ..\src\core\defaults.cppm   core_defaults.o || exit /b 1
+call :Compile ..\src\core\gimbal.cppm     core_gimbal.o   || exit /b 1
+call :Compile ..\src\core\audio.cppm      core_audio.o    || exit /b 1
+call :Compile ..\src\core\script.cppm     core_script.o   || exit /b 1
+call :Compile ..\src\core\subtitle.cppm   core_subtitle.o || exit /b 1
+call :Compile ..\src\host\platform.cppm   host_platform.o || exit /b 1
+call :Compile ..\src\host\system.cppm     host_system.o   || exit /b 1
+call :Compile ..\src\host\project.cppm    host_project.o  || exit /b 1
+call :Compile ..\src\host\media.cppm      host_media.o    || exit /b 1
+call :Compile ..\src\preview\backend.cppm backend.o       || exit /b 1
+call :Compile ..\src\preview\live.cppm    live.o          || exit /b 1
+call :Compile ..\src\app\render.cppm      render.o        || exit /b 1
+call :Compile ..\src\main.cpp             main.o          || exit /b 1
 
 echo [Link] build\%Output%
 "%Compiler%" %LinkFlags% ^
-    std.o text.o platform.o system.o ^
-    project.o gimbal.o audio.o script.o ^
-    subtitle.o backend.o live.o render.o main.o ^
+    std.o core_text.o core_defaults.o core_gimbal.o core_audio.o core_script.o core_subtitle.o ^
+    host_platform.o host_system.o host_project.o host_media.o ^
+    backend.o live.o render.o main.o ^
     %Libraries% -o "%Output%" || exit /b 1
 
 popd

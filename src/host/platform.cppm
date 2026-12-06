@@ -27,17 +27,15 @@ module;
     #endif
 #endif
 
-export module core.platform;
+export module host.platform;
 
 import std;
 import core.text;
 
-// --- Internal OS helpers ---
-
-std::mutex spawn_mutex;
+static std::mutex spawn_mutex;
 
 #if defined(_WIN32)
-std::wstring utf8_to_wide(std::string_view text) {
+static std::wstring utf8_to_wide(std::string_view text) {
     if (text.empty()) return {};
     int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0);
     if (length <= 0) return {};
@@ -46,7 +44,7 @@ std::wstring utf8_to_wide(std::string_view text) {
     return out;
 }
 
-std::string wide_to_utf8(std::wstring_view text) {
+static std::string wide_to_utf8(std::wstring_view text) {
     if (text.empty()) return {};
     int length = WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0, nullptr, nullptr);
     if (length <= 0) return {};
@@ -55,11 +53,9 @@ std::string wide_to_utf8(std::wstring_view text) {
     return out;
 }
 
-std::string quote_win32_arg(std::string_view text) {
+static std::string quote_win32_arg(std::string_view text) {
     if (text.empty()) return "\"\"";
-    if (text.find_first_of(" \t\"&|();,='[]") == std::string_view::npos) {
-        return std::string(text);
-    }
+    if (text.find_first_of(" \t\"&|();,='[]") == std::string_view::npos) return std::string(text);
 
     std::string out = "\"";
     std::size_t backslashes = 0;
@@ -81,7 +77,7 @@ std::string quote_win32_arg(std::string_view text) {
     return out;
 }
 
-std::vector<wchar_t> build_win32_cmdline(const std::vector<std::string>& arguments) {
+static std::vector<wchar_t> build_win32_cmdline(const std::vector<std::string>& arguments) {
     std::string joined;
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         if (i > 0) joined.push_back(' ');
@@ -93,7 +89,7 @@ std::vector<wchar_t> build_win32_cmdline(const std::vector<std::string>& argumen
     return buffer;
 }
 #else
-bool create_cloexec_pipe(int fds[2]) noexcept {
+static bool create_cloexec_pipe(int fds[2]) noexcept {
     if (pipe(fds) != 0) return false;
     if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
         close(fds[0]);
@@ -103,7 +99,7 @@ bool create_cloexec_pipe(int fds[2]) noexcept {
     return true;
 }
 
-void redirect_fd(int from_fd, int target_fd) noexcept {
+static void redirect_fd(int from_fd, int target_fd) noexcept {
     if (from_fd == target_fd) {
         int flags = fcntl(target_fd, F_GETFD);
         if (flags >= 0) fcntl(target_fd, F_SETFD, flags & ~FD_CLOEXEC);
@@ -112,8 +108,6 @@ void redirect_fd(int from_fd, int target_fd) noexcept {
     }
 }
 #endif
-
-// --- Top-level platform utilities ---
 
 export struct timer {
     unsigned period_ms = 1;
@@ -147,8 +141,6 @@ export constexpr std::string_view default_font() noexcept {
     return "DejaVu Sans";
 #endif
 }
-
-// --- Filesystem ---
 
 export namespace filesystem {
 
@@ -189,8 +181,6 @@ status replace(const std::filesystem::path& source, const std::filesystem::path&
 
 } // namespace filesystem
 
-// --- Clock ---
-
 export namespace wall_clock {
 
 std::optional<std::chrono::seconds> local(std::int64_t epoch) {
@@ -198,12 +188,8 @@ std::optional<std::chrono::seconds> local(std::int64_t epoch) {
     constexpr std::int64_t epoch_offset = 11644473600LL;
     if (epoch < -epoch_offset) return std::nullopt;
     std::uint64_t ticks = static_cast<std::uint64_t>(epoch + epoch_offset) * 10000000ULL;
-    FILETIME ft{
-        static_cast<DWORD>(ticks & 0xFFFFFFFFULL),
-        static_cast<DWORD>(ticks >> 32)
-    };
-    SYSTEMTIME utc_st{};
-    SYSTEMTIME loc_st{};
+    FILETIME ft{static_cast<DWORD>(ticks & 0xFFFFFFFFULL), static_cast<DWORD>(ticks >> 32)};
+    SYSTEMTIME utc_st{}, loc_st{};
     if (!FileTimeToSystemTime(&ft, &utc_st)) return std::nullopt;
     if (!SystemTimeToTzSpecificLocalTime(nullptr, &utc_st, &loc_st)) return std::nullopt;
     return std::chrono::seconds{loc_st.wHour * 3600 + loc_st.wMinute * 60 + loc_st.wSecond};
@@ -239,15 +225,9 @@ std::chrono::seconds utc_offset() {
 
 } // namespace wall_clock
 
-// --- Terminal ---
-
 export namespace terminal {
 
-enum class stream {
-    input,
-    output,
-    error
-};
+enum class stream { input, output, error };
 
 void setup() {
 #if defined(_WIN32)
@@ -320,9 +300,16 @@ result<int> run(const std::vector<std::string>& arguments) {
 
 } // namespace terminal
 
-// --- Process ---
-
 export namespace process {
+
+enum class capture_mode { text, binary };
+
+struct process_output {
+    int exit_code = 1;
+    std::string text;
+    std::vector<std::uint8_t> bytes;
+    std::string error_text;
+};
 
 std::uint64_t id() noexcept {
 #if defined(_WIN32)
@@ -339,9 +326,7 @@ std::vector<std::string> arguments(int argc, char** argv) {
     if (wide_values && wide_count > 0) {
         std::vector<std::string> out;
         out.reserve(std::size_t(wide_count));
-        for (int i = 0; i < wide_count; ++i) {
-            out.push_back(wide_to_utf8(std::wstring_view(wide_values[i])));
-        }
+        for (int i = 0; i < wide_count; ++i) out.push_back(wide_to_utf8(std::wstring_view(wide_values[i])));
         LocalFree(wide_values);
         return out;
     }
@@ -360,8 +345,7 @@ std::filesystem::path executable() {
     if (length > 0 && length < buffer.size()) {
         buffer.resize(length);
         auto canonical = std::filesystem::weakly_canonical(std::filesystem::path(buffer), error);
-        if (!error) return canonical;
-        return std::filesystem::path(buffer);
+        return error ? std::filesystem::path(buffer) : canonical;
     }
 #elif defined(__APPLE__)
     std::uint32_t size = 0;
@@ -370,8 +354,7 @@ std::filesystem::path executable() {
         std::string buffer(size, '\0');
         if (_NSGetExecutablePath(buffer.data(), &size) == 0) {
             auto canonical = std::filesystem::weakly_canonical(std::filesystem::path(buffer.c_str()), error);
-            if (!error) return canonical;
-            return std::filesystem::path(buffer.c_str());
+            return error ? std::filesystem::path(buffer.c_str()) : canonical;
         }
     }
 #elif defined(__linux__)
@@ -420,8 +403,7 @@ void reload_path() {
     auto read_reg = [](HKEY root, const wchar_t* subkey) -> std::wstring {
         HKEY key = nullptr;
         if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS) return {};
-        DWORD type = 0;
-        DWORD bytes = 0;
+        DWORD type = 0, bytes = 0;
         std::wstring value;
         if (RegQueryValueExW(key, L"Path", nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
             (type == REG_SZ || type == REG_EXPAND_SZ) && bytes >= sizeof(wchar_t)) {
@@ -446,11 +428,8 @@ void reload_path() {
         return value;
     };
 
-    std::wstring machine = read_reg(
-        HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
+    std::wstring merged = read_reg(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
     std::wstring user = read_reg(HKEY_CURRENT_USER, L"Environment");
-
-    std::wstring merged = machine;
     if (!user.empty()) {
         if (!merged.empty() && merged.back() != L';') merged.push_back(L';');
         merged += user;
@@ -459,13 +438,14 @@ void reload_path() {
 #endif
 }
 
-result<int> run(const std::vector<std::string>& arguments,
-                const std::filesystem::path& working_directory,
-                bool merge_error,
-                std::string* text_output,
-                std::vector<std::uint8_t>* binary_output,
-                std::string* error_output = nullptr) {
+result<process_output> run(const std::vector<std::string>& arguments,
+                           const std::filesystem::path& working_directory = {},
+                           bool merge_error = true,
+                           capture_mode mode = capture_mode::text,
+                           bool capture_error = false) {
     if (arguments.empty()) return fail("Empty process command");
+
+    process_output out;
 
 #if defined(_WIN32)
     auto cmdline = build_win32_cmdline(arguments);
@@ -486,7 +466,7 @@ result<int> run(const std::vector<std::string>& arguments,
         SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
 
         HANDLE err_write_pipe = nullptr;
-        if (!merge_error && error_output) {
+        if (!merge_error && capture_error) {
             if (!CreatePipe(&err_read_pipe, &err_write_pipe, &security, 65536)) {
                 DWORD err = GetLastError();
                 CloseHandle(read_pipe);
@@ -529,16 +509,15 @@ result<int> run(const std::vector<std::string>& arguments,
         }
     }
 
+    std::string err_buf;
     std::optional<std::jthread> err_reader;
     if (err_read_pipe) {
-        err_reader.emplace([err_read_pipe, error_output]() {
+        err_reader.emplace([err_read_pipe, &err_buf]() {
             char buffer[8192];
             DWORD bytes = 0;
             while (ReadFile(err_read_pipe, buffer, sizeof(buffer), &bytes, nullptr) && bytes > 0) {
-                error_output->append(buffer, bytes);
-                if (error_output->size() > 65536) {
-                    error_output->erase(0, error_output->size() - 32768);
-                }
+                err_buf.append(buffer, bytes);
+                if (err_buf.size() > 65536) err_buf.erase(0, err_buf.size() - 32768);
             }
             CloseHandle(err_read_pipe);
         });
@@ -547,24 +526,24 @@ result<int> run(const std::vector<std::string>& arguments,
     std::uint8_t buffer[65536];
     DWORD bytes_read = 0;
     while (ReadFile(read_pipe, buffer, sizeof(buffer), &bytes_read, nullptr) && bytes_read > 0) {
-        if (binary_output) {
-            binary_output->insert(binary_output->end(), buffer, buffer + bytes_read);
-        } else if (text_output) {
-            text_output->append(reinterpret_cast<const char*>(buffer), bytes_read);
-            if (merge_error && text_output->size() > 65536) {
-                text_output->erase(0, text_output->size() - 32768);
-            }
+        if (mode == capture_mode::binary) {
+            out.bytes.insert(out.bytes.end(), buffer, buffer + bytes_read);
+        } else {
+            out.text.append(reinterpret_cast<const char*>(buffer), bytes_read);
+            if (merge_error && out.text.size() > 65536) out.text.erase(0, out.text.size() - 32768);
         }
     }
 
     CloseHandle(read_pipe);
     err_reader.reset();
+    out.error_text = std::move(err_buf);
     WaitForSingleObject(proc.hProcess, INFINITE);
     DWORD exit_code = 1;
     GetExitCodeProcess(proc.hProcess, &exit_code);
     CloseHandle(proc.hThread);
     CloseHandle(proc.hProcess);
-    return int(exit_code);
+    out.exit_code = int(exit_code);
+    return out;
 #else
     std::vector<std::string> storage = arguments;
     std::vector<char*> argv;
@@ -575,26 +554,20 @@ result<int> run(const std::vector<std::string>& arguments,
     std::string cwd_text = working_directory.empty() ? std::string{} : working_directory.native();
     const char* cwd_ptr = cwd_text.empty() ? nullptr : cwd_text.c_str();
 
-    int out_pipe[2]{-1, -1};
-    int err_pipe[2]{-1, -1};
-    int exec_pipe[2]{-1, -1};
+    int out_pipe[2]{-1, -1}, err_pipe[2]{-1, -1}, exec_pipe[2]{-1, -1};
     pid_t child = -1;
 
     {
         std::lock_guard lock(spawn_mutex);
-        if (!create_cloexec_pipe(out_pipe)) {
-            return fail("pipe failed: {}", std::strerror(errno));
-        }
-        if (!merge_error && error_output && !create_cloexec_pipe(err_pipe)) {
+        if (!create_cloexec_pipe(out_pipe)) return fail("pipe failed: {}", std::strerror(errno));
+        if (!merge_error && capture_error && !create_cloexec_pipe(err_pipe)) {
             int err = errno;
-            close(out_pipe[0]);
-            close(out_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
             return fail("pipe(stderr) failed: {}", std::strerror(err));
         }
         if (!create_cloexec_pipe(exec_pipe)) {
             int err = errno;
-            close(out_pipe[0]);
-            close(out_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
             if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
             return fail("pipe(exec) failed: {}", std::strerror(err));
         }
@@ -613,14 +586,11 @@ result<int> run(const std::vector<std::string>& arguments,
                 (void)write(exec_pipe[1], &err_code, sizeof(err_code));
                 _exit(exit_val);
             };
-
             if (cwd_ptr && chdir(cwd_ptr) != 0) report_exit(errno, 126);
-
             if (int null_in = open("/dev/null", O_RDONLY); null_in >= 0) {
                 redirect_fd(null_in, STDIN_FILENO);
                 if (null_in > 2) close(null_in);
             }
-
             redirect_fd(out_pipe[1], STDOUT_FILENO);
             if (merge_error) {
                 redirect_fd(out_pipe[1], STDERR_FILENO);
@@ -630,7 +600,6 @@ result<int> run(const std::vector<std::string>& arguments,
                 redirect_fd(null_err, STDERR_FILENO);
                 if (null_err > 2) close(null_err);
             }
-
             execvp(argv[0], argv.data());
             report_exit(errno, errno == ENOENT ? 127 : 126);
         }
@@ -642,9 +611,7 @@ result<int> run(const std::vector<std::string>& arguments,
 
     int child_errno = 0;
     ssize_t exec_bytes = 0;
-    do {
-        exec_bytes = read(exec_pipe[0], &child_errno, sizeof(child_errno));
-    } while (exec_bytes < 0 && errno == EINTR);
+    do { exec_bytes = read(exec_pipe[0], &child_errno, sizeof(child_errno)); } while (exec_bytes < 0 && errno == EINTR);
     close(exec_pipe[0]);
 
     if (exec_bytes == ssize_t(sizeof(child_errno))) {
@@ -656,19 +623,18 @@ result<int> run(const std::vector<std::string>& arguments,
         return fail("Failed to launch '{}': {}", arguments[0], std::strerror(child_errno));
     }
 
+    std::string err_buf;
     std::optional<std::jthread> err_reader;
     if (err_pipe[0] >= 0) {
         int err_fd = err_pipe[0];
-        err_reader.emplace([err_fd, error_output]() {
+        err_reader.emplace([err_fd, &err_buf]() {
             char buffer[8192];
             for (;;) {
                 ssize_t n = read(err_fd, buffer, sizeof(buffer));
                 if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
-                error_output->append(buffer, std::size_t(n));
-                if (error_output->size() > 65536) {
-                    error_output->erase(0, error_output->size() - 32768);
-                }
+                err_buf.append(buffer, std::size_t(n));
+                if (err_buf.size() > 65536) err_buf.erase(0, err_buf.size() - 32768);
             }
             close(err_fd);
         });
@@ -679,30 +645,28 @@ result<int> run(const std::vector<std::string>& arguments,
         ssize_t n = read(out_pipe[0], buffer, sizeof(buffer));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
-        if (binary_output) {
-            binary_output->insert(binary_output->end(), buffer, buffer + n);
-        } else if (text_output) {
-            text_output->append(reinterpret_cast<const char*>(buffer), std::size_t(n));
-            if (merge_error && text_output->size() > 65536) {
-                text_output->erase(0, text_output->size() - 32768);
-            }
+        if (mode == capture_mode::binary) {
+            out.bytes.insert(out.bytes.end(), buffer, buffer + n);
+        } else {
+            out.text.append(reinterpret_cast<const char*>(buffer), std::size_t(n));
+            if (merge_error && out.text.size() > 65536) out.text.erase(0, out.text.size() - 32768);
         }
     }
 
     close(out_pipe[0]);
     err_reader.reset();
+    out.error_text = std::move(err_buf);
 
     int st = 0;
     while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
-    if (WIFEXITED(st)) return WEXITSTATUS(st);
-    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
-    return 1;
+    if (WIFEXITED(st)) out.exit_code = WEXITSTATUS(st);
+    else if (WIFSIGNALED(st)) out.exit_code = 128 + WTERMSIG(st);
+    else out.exit_code = 1;
+    return out;
 #endif
 }
 
 } // namespace process
-
-// --- Package manager discovery ---
 
 export namespace package {
 
